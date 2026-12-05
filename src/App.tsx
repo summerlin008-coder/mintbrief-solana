@@ -7,8 +7,10 @@ import { ProvenanceRail } from './components/ProvenanceRail';
 import { TransportMcpView } from './components/TransportMcpView';
 import { buildResearchBrief } from './engine/briefGuard';
 import { resolveQueryCandidates } from './engine/disambiguator';
+import { getEvalCaseById, runEvalCase } from './engine/evalHarness';
 import { parseResearchQuery } from './engine/solanaAddress';
 import type {
+  AgentTraceStep,
   DataMode,
   EvidenceSpan,
   ResearchBrief,
@@ -17,6 +19,7 @@ import type {
 } from './engine/types';
 import {
   type ApiSettings,
+  createRunTraceCollector,
   fetchLiveTokenSnapshot,
   getDefaultSettings,
   searchSolanaCandidates,
@@ -56,8 +59,11 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [resolution, setResolution] = useState<ResolutionResult | null>(null);
   const [brief, setBrief] = useState<ResearchBrief | null>(null);
+  const [runTrace, setRunTrace] = useState<AgentTraceStep[]>([]);
   const [selectedEvidence, setSelectedEvidence] = useState<EvidenceSpan | null>(null);
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
+  const [replayCaseId, setReplayCaseId] = useState<string | null>(null);
+  const [replayCaseTitle, setReplayCaseTitle] = useState<string | null>(null);
 
   const handleSaveSettings = (next: ApiSettings) => {
     setSettings(next);
@@ -65,6 +71,7 @@ export function App() {
       window.localStorage.setItem('mintbrief_cg_key', next.coingeckoApiKey);
       window.localStorage.setItem('mintbrief_cg_plan', next.coingeckoPlan);
       window.localStorage.setItem('mintbrief_sol_rpc', next.solanaRpcUrl);
+      window.localStorage.setItem('mintbrief_mcp_bridge', next.coingeckoMcpBridgeUrl);
     }
   };
 
@@ -76,41 +83,96 @@ export function App() {
       forceFresh = false
     ) => {
       const trimmed = rawQuery.trim();
+      setReplayCaseId(null);
+      setReplayCaseTitle(null);
       if (typeof window !== 'undefined' && trimmed) {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.set('q', explicitLockMints.length > 0 ? explicitLockMints.join(' ') : trimmed);
         if (targetMode === 'SANDBOX_FIXTURE') nextUrl.searchParams.set('mode', 'sandbox');
         else nextUrl.searchParams.delete('mode');
+        nextUrl.searchParams.delete('evalCase');
         window.history.replaceState(null, '', nextUrl.toString());
       }
+
+      const collector = createRunTraceCollector();
       const parsed = parseResearchQuery(trimmed);
+      collector.add({
+        stepId: 'step-parse-intent',
+        toolName: 'parse_query_intent',
+        mcpEquivalent: 'Local Base58 & comparison parser',
+        transport: 'LOCAL_ENGINE',
+        status: 'OK',
+        durationMs: 1,
+        summary: `Extracted ${parsed.explicitMints.length} Base58 mint(s), ${parsed.tickerTerms.length} ticker term(s)${parsed.isComparison ? ' [compare]' : ''}.`,
+      });
+
       setLoading(true);
       setBrief(null);
       setSelectedEvidence(null);
+      setRunTrace([...collector.steps]);
 
       try {
         let candidates: TokenCandidate[] = [];
         if (explicitLockMints.length === 0 && parsed.explicitMints.length === 0 && parsed.tickerTerms.length > 0) {
           if (targetMode === 'LIVE_API') {
             const term = parsed.tickerTerms[0];
-            candidates = await searchSolanaCandidates(term, settings, forceFresh);
+            candidates = await searchSolanaCandidates(term, settings, forceFresh, collector);
           } else {
             candidates = searchSandboxCandidates(trimmed);
+            collector.add({
+              stepId: 'step-sandbox-search',
+              toolName: 'sandbox_fixtures.search_pools',
+              mcpEquivalent: 'Offline deterministic candidate fixture lookup',
+              transport: 'DETERMINISTIC_FIXTURE',
+              status: 'OK',
+              durationMs: 1,
+              summary: `Loaded ${candidates.length} sandbox candidate(s) for "${trimmed}".`,
+            });
           }
         }
 
         const res = resolveQueryCandidates(parsed, candidates, explicitLockMints);
+        collector.add({
+          stepId: 'step-disambig-gate',
+          toolName: 'gate.disambiguation_check',
+          mcpEquivalent: 'Deterministic Mint Lock Gate',
+          transport: 'LOCAL_ENGINE',
+          status:
+            res.status === 'NEEDS_DISAMBIGUATION'
+              ? 'GATED'
+              : res.status === 'RESOLVED'
+                ? 'OK'
+                : 'REFUSED',
+          durationMs: 1,
+          summary: res.reasonMessage,
+        });
+
         setResolution(res);
+        setRunTrace([...collector.steps]);
 
         if (res.status === 'RESOLVED' && res.lockedMints.length > 0) {
           const snapshots =
             targetMode === 'LIVE_API'
               ? await Promise.all(
-                  res.lockedMints.map((mint) => fetchLiveTokenSnapshot(mint, settings, forceFresh))
+                  res.lockedMints.map((mint) =>
+                    fetchLiveTokenSnapshot(mint, settings, forceFresh, collector)
+                  )
                 )
               : res.lockedMints
                   .map((mint) => SANDBOX_SNAPSHOTS[mint])
                   .filter((snap): snap is NonNullable<typeof snap> => Boolean(snap));
+
+          if (targetMode === 'SANDBOX_FIXTURE' && snapshots.length > 0) {
+            collector.add({
+              stepId: 'step-sandbox-snap',
+              toolName: 'sandbox_fixtures.get_snapshot',
+              mcpEquivalent: 'Offline deterministic token snapshot',
+              transport: 'DETERMINISTIC_FIXTURE',
+              status: 'OK',
+              durationMs: 1,
+              summary: `Loaded ${snapshots.length} pinned sandbox snapshot(s).`,
+            });
+          }
 
           if (snapshots.length === 0 && targetMode === 'SANDBOX_FIXTURE') {
             setResolution({
@@ -121,13 +183,26 @@ export function App() {
               reasonMessage:
                 'Mint not present in offline Sandbox Fixtures. Switch to Live CoinGecko API mode to query any Solana Base58 mint.',
             });
+            setRunTrace([...collector.steps]);
             return;
           }
 
-          const generated = buildResearchBrief(snapshots, targetMode, trimmed, res.lockedMints);
+          const generated = buildResearchBrief(
+            snapshots,
+            targetMode,
+            trimmed,
+            res.lockedMints,
+            new Date().toISOString(),
+            collector.steps
+          );
           setBrief(generated);
+          setRunTrace(generated.trace);
+
+          const firstInsight = generated.insights.find((i) => i.evidenceId && generated.evidenceMap[i.evidenceId]);
           const firstClaim = generated.claims[0];
-          if (firstClaim && generated.evidenceMap[firstClaim.evidenceId]) {
+          if (firstInsight?.evidenceId && generated.evidenceMap[firstInsight.evidenceId]) {
+            setSelectedEvidence(generated.evidenceMap[firstInsight.evidenceId]);
+          } else if (firstClaim && generated.evidenceMap[firstClaim.evidenceId]) {
             setSelectedEvidence(generated.evidenceMap[firstClaim.evidenceId]);
           }
         }
@@ -145,6 +220,7 @@ export function App() {
                 message: err instanceof Error ? err.message : 'Unexpected fetch error',
               };
         setResolution(resolveQueryCandidates(parsed, [], [], upstreamErr));
+        setRunTrace([...collector.steps]);
       } finally {
         setLoading(false);
       }
@@ -152,10 +228,43 @@ export function App() {
     [settings]
   );
 
+  const executeEvalReplay = useCallback((caseId: string, overrideLockMints?: string[]) => {
+    const spec = getEvalCaseById(caseId);
+    if (!spec) return;
+    const effectiveSpec =
+      overrideLockMints && overrideLockMints.length > 0
+        ? { ...spec, lockedMints: overrideLockMints }
+        : spec;
+    const output = runEvalCase(effectiveSpec);
+    setActiveTab('workbench');
+    setDataMode('EVAL_REPLAY');
+    setQueryInput(spec.query);
+    setReplayCaseId(spec.id);
+    setReplayCaseTitle(`${spec.id} — ${spec.title}`);
+    setResolution(output.resolution);
+    setBrief(output.brief);
+    setRunTrace(output.trace);
+    setSelectedEvidence(
+      output.brief?.claims[0]
+        ? output.brief.evidenceMap[output.brief.claims[0].evidenceId] ?? null
+        : null
+    );
+    if (typeof window !== 'undefined') {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set('evalCase', spec.id);
+      window.history.replaceState(null, '', nextUrl.toString());
+    }
+  }, []);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const evalCase = params.get('evalCase');
+    if (evalCase && getEvalCaseById(evalCase)) {
+      executeEvalReplay(evalCase);
+      return;
+    }
     const urlQuery = params.get('q');
-    const urlMode = params.get('mode') === 'sandbox' ? 'SANDBOX_FIXTURE' : 'LIVE_API';
+    const urlMode: DataMode = params.get('mode') === 'sandbox' ? 'SANDBOX_FIXTURE' : 'LIVE_API';
     if (urlQuery && urlQuery.trim()) {
       setQueryInput(urlQuery);
       setDataMode(urlMode);
@@ -223,7 +332,7 @@ export function App() {
             className={`nav-tab ${activeTab === 'transport' ? 'active' : ''}`}
             onClick={() => setActiveTab('transport')}
           >
-            Transport & MCP
+            Transport &amp; MCP
           </button>
         </nav>
 
@@ -233,7 +342,11 @@ export function App() {
             title="Active telemetry mode"
           >
             <span className="dot-indicator" />
-            {dataMode === 'LIVE_API' ? 'LIVE API' : 'SANDBOX'}
+            {dataMode === 'LIVE_API'
+              ? 'LIVE API'
+              : dataMode === 'EVAL_REPLAY'
+                ? 'EVAL REPLAY'
+                : 'SANDBOX'}
           </span>
 
           <button
@@ -268,7 +381,9 @@ export function App() {
                   className="query-form"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void executeInspection(queryInput, [], dataMode);
+                    const modeToUse = dataMode === 'EVAL_REPLAY' ? 'LIVE_API' : dataMode;
+                    if (dataMode === 'EVAL_REPLAY') setDataMode('LIVE_API');
+                    void executeInspection(queryInput, [], modeToUse);
                   }}
                 >
                   <input
@@ -326,22 +441,38 @@ export function App() {
 
               {/* Loading Indicator */}
               {loading && (
-                <div className="surface-panel" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <ShieldCheck size={16} color="#14b8a6" />
-                  <span style={{ fontSize: 13 }}>
-                    Querying CoinGecko Onchain, CoinGecko API v3, and Solana Mainnet RPC...
-                  </span>
+                <div className="surface-panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <ShieldCheck size={16} color="#14b8a6" />
+                    <span style={{ fontSize: 13 }}>
+                      Running CoinGecko Onchain, CoinGecko API v3, and Solana Mainnet RPC tool trace...
+                    </span>
+                  </div>
                 </div>
               )}
 
               {/* State: Upstream Error (Zero Silent Mock Fallback) */}
               {!loading && resolution?.status === 'UPSTREAM_ERROR' && (
                 <section className="gate-banner error" aria-label="Upstream Error Notice">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <AlertTriangle size={18} color="#ef4444" />
-                    <h2 className="gate-title">
-                      Upstream Data Unavailable (No Synthetic Fallback Permitted)
-                    </h2>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <AlertTriangle size={18} color="#ef4444" />
+                      <h2 className="gate-title">
+                        {replayCaseTitle
+                          ? `Replay (${replayCaseId}): Upstream Error Guard`
+                          : 'Upstream Data Unavailable (No Synthetic Fallback Permitted)'}
+                      </h2>
+                    </div>
+                    {replayCaseTitle && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => handleRunPreset('TRUMP', 'LIVE_API')}
+                      >
+                        Exit Replay
+                      </button>
+                    )}
                   </div>
                   <p className="gate-sub">{resolution.reasonMessage}</p>
                   {resolution.errorDetail?.endpoint && (
@@ -353,7 +484,10 @@ export function App() {
                     <button
                       type="button"
                       className="btn-primary"
-                      onClick={() => void executeInspection(queryInput, [], 'LIVE_API', true)}
+                      onClick={() => {
+                        setDataMode('LIVE_API');
+                        void executeInspection(queryInput, [], 'LIVE_API', true);
+                      }}
                     >
                       <RefreshCw size={14} />
                       Retry Live Fetch
@@ -382,7 +516,23 @@ export function App() {
               {/* State: Not Found / Invalid Mint */}
               {!loading && resolution?.status === 'NOT_FOUND' && (
                 <section className="gate-banner warn">
-                  <h2 className="gate-title">No Verified Mint Matched</h2>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <h2 className="gate-title">
+                      {replayCaseTitle
+                        ? `Replay (${replayCaseId}): No Verified Mint Matched`
+                        : 'No Verified Mint Matched'}
+                    </h2>
+                    {replayCaseTitle && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => handleRunPreset('TRUMP', 'LIVE_API')}
+                      >
+                        Exit Replay
+                      </button>
+                    )}
+                  </div>
                   <p className="gate-sub">{resolution.reasonMessage}</p>
                 </section>
               )}
@@ -394,7 +544,16 @@ export function App() {
                   reasonMessage={resolution.reasonMessage}
                   candidates={resolution.candidates}
                   isComparison={resolution.parsedQuery.isComparison}
-                  onLockMints={(mints) => void executeInspection(queryInput, mints, dataMode)}
+                  trace={runTrace}
+                  selectedCandidateMint={selectedEvidence?.claimId ?? null}
+                  onInspectCandidate={handleSelectEvidence}
+                  onLockMints={(mints) => {
+                    if (replayCaseId) {
+                      executeEvalReplay(replayCaseId, mints);
+                    } else {
+                      void executeInspection(queryInput, mints, dataMode === 'EVAL_REPLAY' ? 'LIVE_API' : dataMode);
+                    }
+                  }}
                 />
               )}
 
@@ -404,8 +563,20 @@ export function App() {
                   brief={brief}
                   selectedEvidenceId={selectedEvidence?.claimId ?? null}
                   settings={settings}
+                  replayCaseTitle={replayCaseTitle}
+                  onExitReplay={() => handleRunPreset('TRUMP', 'LIVE_API')}
                   onSelectEvidence={handleSelectEvidence}
-                  onUnlockMint={() => void executeInspection(queryInput, [], dataMode)}
+                  onUnlockMint={() => {
+                    if (replayCaseId) {
+                      executeEvalReplay(replayCaseId);
+                    } else {
+                      void executeInspection(
+                        queryInput,
+                        [],
+                        dataMode === 'EVAL_REPLAY' ? 'LIVE_API' : dataMode
+                      );
+                    }
+                  }}
                 />
               )}
             </div>
@@ -416,15 +587,15 @@ export function App() {
               brief={brief}
               mobileOpen={mobileRailOpen}
               onCloseMobile={() => setMobileRailOpen(false)}
+              onSelectEvidence={handleSelectEvidence}
             />
           </div>
         )}
 
         {activeTab === 'eval' && (
           <EvalHarnessView
-            onReplayCase={(q) => {
-              const useSandbox = q.includes('7xTaikMint');
-              handleRunPreset(q, useSandbox ? 'SANDBOX_FIXTURE' : 'LIVE_API');
+            onReplayCase={(caseId) => {
+              executeEvalReplay(caseId);
             }}
           />
         )}

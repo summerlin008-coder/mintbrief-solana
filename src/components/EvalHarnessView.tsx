@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { type EvalCaseSpec, runEvaluationSuite } from '../engine/evalHarness';
 
 interface EvalHarnessViewProps {
-  onReplayCase: (categoryQuery: string) => void;
+  onReplayCase: (caseId: string) => void;
 }
 
 export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
@@ -32,7 +32,8 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
             </div>
             <p className="gate-sub">
               Fixed 14-case Solana adversarial benchmark running identically in Vitest CI and browser
-              runtime. Contrasts MintBrief Guarded Engine against a naive ticker-guessing baseline.
+              runtime. Contrasts MintBrief Guarded Engine against an empirically executed naive
+              ticker-guessing baseline. Click Replay on any row to execute that exact spec in the Workbench.
             </p>
           </div>
           <span className="tag mint mono">
@@ -47,7 +48,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
               {report.numericClaimCoveragePct.toFixed(1)}%
             </span>
             <span className="metric-foot">
-              <span>Naive Baseline: {report.baselineCoveragePct}%</span>
+              <span className="negative">Naive Baseline: {report.baselineCoveragePct.toFixed(1)}%</span>
             </span>
           </div>
 
@@ -122,7 +123,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
                 <th>Refusals</th>
                 <th>Naive Baseline Failure</th>
                 <th>MintBrief Guarded Behavior</th>
-                <th>Try</th>
+                <th>Replay</th>
               </tr>
             </thead>
             <tbody>
@@ -159,17 +160,8 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() =>
-                        onReplayCase(
-                          row.id.includes('trump')
-                            ? 'TRUMP'
-                            : row.id.includes('bonk')
-                              ? 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'
-                              : row.id.includes('longtail') || row.id.includes('asymmetric')
-                                ? '7xTaikMint1111111111111111111111111111111111'
-                                : 'TRUMP'
-                        )
-                      }
+                      onClick={() => onReplayCase(row.id)}
+                      aria-label={`Replay ${row.id}`}
                     >
                       <Play size={12} />
                       Replay

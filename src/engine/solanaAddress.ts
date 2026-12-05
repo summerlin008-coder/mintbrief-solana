@@ -40,6 +40,11 @@ const STOP_WORDS = new Set([
   'POOL',
   'POOLS',
   'RISK',
+  'TRADE',
+  'DEPTH',
+  'OVERHANG',
+  'AUTHORITY',
+  'AUDIT',
 ]);
 
 export function isValidSolanaAddress(input: string): boolean {
@@ -53,7 +58,7 @@ export function shortAddress(address: string, head = 4, tail = 4): string {
 }
 
 export function extractSolanaMintsFromQuery(query: string): string[] {
-  const parts = query.split(/[\s,;()[\]{}]+/).filter(Boolean);
+  const parts = query.split(/[\s,;()[\]{}?!.:;"']+/).filter(Boolean);
   const seen = new Set<string>();
   const mints: string[] = [];
   for (const part of parts) {
@@ -71,7 +76,7 @@ export function parseResearchQuery(rawInput: string): ParsedQuery {
   const isComparison = /\b(vs|versus|compare)\b/i.test(raw) || explicitMints.length >= 2;
 
   const rawParts = raw
-    .replace(/[,/()[\]{}]/g, ' ')
+    .replace(/[,/()[\]{}?!.:;"']+/g, ' ')
     .split(/\s+/)
     .map((p) => p.replace(/^\$+/, '').trim())
     .filter(Boolean);

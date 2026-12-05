@@ -4,8 +4,9 @@ export interface ChartBarGeometry {
   poolAddress: string;
   pairName: string;
   dexName: string;
-  reserveUsd: number;
-  volume24hUsd: number;
+  rawPoolIndex: number;
+  reserveUsd: number | null;
+  volume24hUsd: number | null;
   x: number;
   y: number;
   barWidth: number;
@@ -27,7 +28,7 @@ export interface ChartLayout {
 
 /**
  * Pure SVG coordinate mapper for pool liquidity reserves & 24h volume overlays.
- * Single source of truth used by PoolDepthChart and coordinate round-trip tests.
+ * Preserves null fields faithfully and carries rawPoolIndex for exact JSONPath tracing.
  */
 export function computePoolChartLayout(
   pools: PoolLiquidityEntry[],
@@ -44,7 +45,7 @@ export function computePoolChartLayout(
   const visible = pools.slice(0, 6);
   const maxValueUsd = Math.max(
     1,
-    ...visible.map((p) => Math.max(p.reserveUsd || 0, p.volume24hUsd || 0))
+    ...visible.map((p) => Math.max(p.reserveUsd ?? 0, p.volume24hUsd ?? 0))
   );
 
   if (visible.length === 0) {
@@ -61,11 +62,15 @@ export function computePoolChartLayout(
   }
 
   const slotWidth = plotWidth / visible.length;
-  const barWidth = Math.max(16, Math.min(54, slotWidth * 0.56));
+  const barWidth = Math.max(16, Math.min(58, slotWidth * 0.56));
 
   const bars: ChartBarGeometry[] = visible.map((pool, index) => {
-    const reserve = Math.max(0, Number.isFinite(pool.reserveUsd) ? pool.reserveUsd : 0);
-    const volume = Math.max(0, Number.isFinite(pool.volume24hUsd) ? pool.volume24hUsd : 0);
+    const reserve =
+      pool.reserveUsd !== null && Number.isFinite(pool.reserveUsd) ? Math.max(0, pool.reserveUsd) : 0;
+    const volume =
+      pool.volume24hUsd !== null && Number.isFinite(pool.volume24hUsd)
+        ? Math.max(0, pool.volume24hUsd)
+        : 0;
     const ratioOfMax = reserve / maxValueUsd;
     const volRatio = Math.min(1, volume / maxValueUsd);
 
@@ -78,8 +83,9 @@ export function computePoolChartLayout(
       poolAddress: pool.poolAddress,
       pairName: pool.pairName,
       dexName: pool.dexName,
-      reserveUsd: reserve,
-      volume24hUsd: volume,
+      rawPoolIndex: pool.rawPoolIndex,
+      reserveUsd: pool.reserveUsd,
+      volume24hUsd: pool.volume24hUsd,
       x: Number(x.toFixed(2)),
       y: Number(y.toFixed(2)),
       barWidth: Number(barWidth.toFixed(2)),
@@ -109,7 +115,9 @@ export function yCoordToValueUsd(y: number, layout: ChartLayout): number {
 }
 
 export function valueUsdToYCoord(valueUsd: number, layout: ChartLayout): number {
-  if (layout.maxValueUsd <= 0) return layout.padTop + Math.max(1, layout.height - layout.padTop - layout.padBottom);
+  if (layout.maxValueUsd <= 0) {
+    return layout.padTop + Math.max(1, layout.height - layout.padTop - layout.padBottom);
+  }
   const plotHeight = Math.max(1, layout.height - layout.padTop - layout.padBottom);
   const ratio = Math.min(1, Math.max(0, valueUsd / layout.maxValueUsd));
   return layout.padTop + plotHeight - ratio * plotHeight;

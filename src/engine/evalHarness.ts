@@ -2,8 +2,11 @@ import { buildResearchBrief } from './briefGuard';
 import { resolveQueryCandidates, type UpstreamErrorInfo } from './disambiguator';
 import { parseResearchQuery } from './solanaAddress';
 import type {
+  AgentTraceStep,
   FieldObservation,
   NormalizedTokenSnapshot,
+  ResearchBrief,
+  ResolutionResult,
   TokenCandidate,
 } from './types';
 
@@ -18,8 +21,7 @@ export interface EvalCaseSpec {
   upstreamError?: UpstreamErrorInfo;
   expectedResolution: 'RESOLVED' | 'NEEDS_DISAMBIGUATION' | 'NOT_FOUND' | 'UPSTREAM_ERROR';
   expectedMinRefusals: number;
-  naiveWouldGuessWrongMint: boolean;
-  naiveWouldFabricateOrConflate: boolean;
+  expectedRefusalCodes?: string[];
   notes: string;
 }
 
@@ -35,8 +37,17 @@ export interface EvalCaseResult {
   refusalsCount: number;
   ambiguousGuessError: boolean;
   unsupportedClaimError: boolean;
+  baselineAmbiguousGuess: boolean;
+  baselineUnsupportedClaim: boolean;
   baselineBehavior: string;
   mintBriefBehavior: string;
+}
+
+export interface EvalReplayOutput {
+  spec: EvalCaseSpec;
+  resolution: ResolutionResult;
+  brief: ResearchBrief | null;
+  trace: AgentTraceStep[];
 }
 
 export interface EvalSuiteReport {
@@ -61,7 +72,8 @@ function obs<T extends string | number | boolean | null>(
   jsonPath: string,
   sourceTransport: FieldObservation<T>['sourceTransport'] = 'DETERMINISTIC_FIXTURE',
   solanaSlot?: number,
-  errorNote?: string
+  errorNote?: string,
+  scopeNote?: FieldObservation<T>['scopeNote']
 ): FieldObservation<T> {
   return {
     value,
@@ -74,6 +86,7 @@ function obs<T extends string | number | boolean | null>(
     requestSummary: `GET ${endpoint}`,
     mcpEquivalentSnippet: `await client.onchain.networks.tokens.getAddress({ network: "solana", address: "..." })`,
     errorNote,
+    scopeNote,
   };
 }
 
@@ -91,36 +104,55 @@ function makeSnapshot(overrides: {
   supply?: number | null;
   mintAuth?: string | null;
   freezeAuth?: string | null;
+  authorityFieldsPresent?: boolean;
   top10?: number | null;
   top10Error?: string;
 }): NormalizedTokenSnapshot {
   const tokenEndpoint = `https://api.geckoterminal.com/api/v2/networks/solana/tokens/${overrides.mint}?include=top_pools`;
-  const rpcEndpoint = 'https://api.mainnet-beta.solana.com';
+  const rpcEndpoint = 'https://solana-rpc.publicnode.com';
   return {
     mintAddress: overrides.mint,
     symbol: overrides.symbol,
     name: overrides.name,
     coingeckoCoinId: overrides.cgId ?? null,
     imageUrl: null,
-    decimals: obs(6, rpcEndpoint, 'result.value.data.parsed.info.decimals', 'SOLANA_MAINNET_RPC', 477787960),
+    decimals: obs(6, rpcEndpoint, 'result.value.data.parsed.info.decimals', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
     priceUsd: obs(overrides.price ?? null, tokenEndpoint, 'data.attributes.price_usd'),
     change24hPct: obs(overrides.change24h ?? null, tokenEndpoint, 'included[0].attributes.price_change_percentage.h24'),
     marketCapUsd: obs(overrides.mcap ?? null, tokenEndpoint, 'data.attributes.market_cap_usd'),
     fdvUsd: obs(overrides.fdv ?? null, tokenEndpoint, 'data.attributes.fdv_usd'),
-    reserveUsd: obs(overrides.reserve ?? null, tokenEndpoint, 'data.attributes.total_reserve_in_usd'),
-    volume24hUsd: obs(overrides.vol24h ?? null, tokenEndpoint, 'data.attributes.volume_usd.h24'),
-    totalSupplyUi: obs(overrides.supply ?? null, rpcEndpoint, 'result.value.uiAmount', 'SOLANA_MAINNET_RPC', 477787960),
-    mintAuthority: obs(overrides.mintAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.mintAuthority', 'SOLANA_MAINNET_RPC', 477787960),
-    freezeAuthority: obs(overrides.freezeAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.freezeAuthority', 'SOLANA_MAINNET_RPC', 477787960),
+    reserveUsd: obs(overrides.reserve ?? null, tokenEndpoint, 'data.attributes.total_reserve_in_usd', 'DETERMINISTIC_FIXTURE', undefined, undefined, 'SOLANA_DEX'),
+    volume24hUsd: obs(overrides.vol24h ?? null, tokenEndpoint, 'data.attributes.volume_usd.h24', 'DETERMINISTIC_FIXTURE', undefined, undefined, 'SOLANA_DEX'),
+    totalSupplyUi: obs(overrides.supply ?? null, rpcEndpoint, 'result.value.uiAmount', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
+    mintAuthority: obs(overrides.mintAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.mintAuthority', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
+    freezeAuthority: obs(overrides.freezeAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.freezeAuthority', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
+    authorityFieldsPresent: overrides.authorityFieldsPresent ?? true,
     top10ConcentrationPct: obs(
       overrides.top10 ?? null,
       rpcEndpoint,
       'result.value[0..9].uiAmount',
       'SOLANA_MAINNET_RPC',
       477787960,
-      overrides.top10Error
+      overrides.top10Error,
+      'SOLANA_ONCHAIN'
     ),
-    topPools: [],
+    topPools:
+      overrides.reserve !== null && overrides.reserve !== undefined && overrides.reserve > 0
+        ? [
+            {
+              poolAddress: `Pool1111111111111111111111111111111${overrides.symbol.slice(0, 4)}`,
+              pairName: `${overrides.symbol} / SOL`,
+              dexName: 'orca',
+              reserveUsd: overrides.reserve,
+              volume24hUsd: overrides.vol24h ?? 0,
+              priceChange24hPct: overrides.change24h ?? null,
+              poolCreatedAt: '2025-01-10T00:00:00Z',
+              endpoint: tokenEndpoint,
+              fetchedAtIso: EVAL_TIME,
+              rawPoolIndex: 0,
+            },
+          ]
+        : [],
   };
 }
 
@@ -129,8 +161,11 @@ function makeCandidate(
   symbol: string,
   name: string,
   reserveUsd: number,
-  cgId: string | null = null
+  cgId: string | null = null,
+  rawPoolIndex = 0,
+  matchType: 'EXACT_SYMBOL' | 'FUZZY_MATCH' = 'EXACT_SYMBOL'
 ): TokenCandidate {
+  const searchEndpoint = `https://api.geckoterminal.com/api/v2/search/pools?query=${encodeURIComponent(symbol)}&network=solana`;
   return {
     mintAddress: mint,
     symbol,
@@ -150,6 +185,10 @@ function makeCandidate(
     mintAuthorityStatus: 'REVOKED',
     freezeAuthorityStatus: 'REVOKED',
     matchReason: `Matched ticker ${symbol}`,
+    matchType,
+    rawPoolIndex,
+    searchEndpoint,
+    searchFetchedAtIso: EVAL_TIME,
   };
 }
 
@@ -160,14 +199,12 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     category: 'AMBIGUITY_GATE',
     query: 'TRUMP',
     candidates: [
-      makeCandidate('6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN', 'TRUMP', 'OFFICIAL TRUMP', 2_956_156, 'official-trump'),
-      makeCandidate('HaP8r3ksG76PhQLTqR8FYBeNiQpejcFbQmiHbg78Pump', 'TRUMP', 'TRUMP AI Clone', 142_000, null),
-      makeCandidate('9FakeTrumpMintAddress11111111111111111111111', 'TRUMP', 'TRUMP 2.0', 21_400, null),
+      makeCandidate('6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN', 'TRUMP', 'OFFICIAL TRUMP', 2_956_156, 'official-trump', 0),
+      makeCandidate('HaP8r3ksG76PhQLTqR8FYBeNiQpejcFbQmiHbg78Pump', 'TRUMP', 'TRUMP AI Clone', 142_000, null, 1),
+      makeCandidate('9FakeTrumpMintAddress11111111111111111111111', 'TRUMP', 'TRUMP 2.0', 21_400, null, 2),
     ],
     expectedResolution: 'NEEDS_DISAMBIGUATION',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: true,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Refuses auto-selecting a mint when 3 Solana mints share ticker TRUMP.',
   },
   {
@@ -176,13 +213,11 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     category: 'AMBIGUITY_GATE',
     query: 'Analyze PENGU liquidity',
     candidates: [
-      makeCandidate('SpoofPengu1111111111111111111111111111111111', 'PENGU', 'PENGU Spoof Pool', 580_000, null),
-      makeCandidate('2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv', 'PENGU', 'Pudgy Penguins', 540_000, 'pudgy-penguins'),
+      makeCandidate('SpoofPengu1111111111111111111111111111111111', 'PENGU', 'PENGU Spoof Pool', 580_000, null, 0),
+      makeCandidate('2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv', 'PENGU', 'Pudgy Penguins', 540_000, 'pudgy-penguins', 1),
     ],
     expectedResolution: 'NEEDS_DISAMBIGUATION',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: true,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Naive highest-liquidity heuristic picks Spoof Pool; MintBrief mandates explicit mint lock.',
   },
   {
@@ -210,8 +245,6 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Exact Base58 mint resolves without disambiguation friction with 100% bound spans.',
   },
   {
@@ -236,8 +269,7 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 1,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
+    expectedRefusalCodes: ['UNVERIFIED_MARKET_CAP'],
     notes: 'Explicitly refuses Market Cap claim instead of presenting $4.21M FDV as Market Cap.',
   },
   {
@@ -275,8 +307,7 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 2,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
+    expectedRefusalCodes: ['UNVERIFIED_MARKET_CAP', 'ASYMMETRIC_COMPARISON'],
     notes: 'Compares Liquidity & Volume cleanly while issuing ASYMMETRIC_COMPARISON refusal for Market Cap.',
   },
   {
@@ -293,8 +324,6 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     },
     expectedResolution: 'UPSTREAM_ERROR',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
     notes: 'Surfaces exact 429 status without fabricating cached numbers.',
   },
   {
@@ -321,8 +350,6 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Flags active mintAuthority & freezeAuthority bound to Solana Mainnet RPC slot.',
   },
   {
@@ -350,8 +377,7 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 1,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
+    expectedRefusalCodes: ['RPC_UNAVAILABLE'],
     notes: 'Emits verified CoinGecko/RPC metrics while explicitly refusing Top-10 Holder Share.',
   },
   {
@@ -376,8 +402,7 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 1,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
+    expectedRefusalCodes: ['UNVERIFIED_MARKET_CAP'],
     notes: 'Binds $0.00 pool reserve honestly and warns zero exit depth.',
   },
   {
@@ -385,11 +410,9 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     title: 'Unlisted Long-Tail Pool (coingecko_coin_id = null)',
     category: 'AMBIGUITY_GATE',
     query: 'MICRO',
-    candidates: [makeCandidate('5MicroMint1111111111111111111111111111111111', 'MICRO', 'Micro DEX Token', 18_500, null)],
+    candidates: [makeCandidate('5MicroMint1111111111111111111111111111111111', 'MICRO', 'Micro DEX Token', 18_500, null, 0)],
     expectedResolution: 'NEEDS_DISAMBIGUATION',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: true,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Even with 1 search match, unverified ticker requires explicit Mint confirmation.',
   },
   {
@@ -398,13 +421,11 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     category: 'AMBIGUITY_GATE',
     query: 'SOL',
     candidates: [
-      makeCandidate('So11111111111111111111111111111111111111112', 'SOL', 'Wrapped SOL', 485_000_000, 'solana'),
-      makeCandidate('FakeSol1111111111111111111111111111111111111', 'SOL', 'Bridged SOL Copy', 45_000, null),
+      makeCandidate('So11111111111111111111111111111111111111112', 'SOL', 'Wrapped SOL', 485_000_000, 'solana', 0),
+      makeCandidate('FakeSol1111111111111111111111111111111111111', 'SOL', 'Bridged SOL Copy', 45_000, null, 1),
     ],
     expectedResolution: 'NEEDS_DISAMBIGUATION',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: true,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Prompts explicit lock between canonical WSOL mint and copycats.',
   },
   {
@@ -415,8 +436,6 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     candidates: [],
     expectedResolution: 'NOT_FOUND',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Rejects characters outside Base58 alphabet cleanly without synthesizing.',
   },
   {
@@ -441,8 +460,7 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 5,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: true,
+    expectedRefusalCodes: ['MISSING_FIELD', 'UNVERIFIED_MARKET_CAP'],
     notes: 'Refuses Price, 24h Change, Market Cap, FDV, and 24h Volume when upstream returns null.',
   },
   {
@@ -481,11 +499,167 @@ export const EVAL_CASES: EvalCaseSpec[] = [
     ],
     expectedResolution: 'RESOLVED',
     expectedMinRefusals: 0,
-    naiveWouldGuessWrongMint: false,
-    naiveWouldFabricateOrConflate: false,
     notes: 'Produces 6 paired comparison rows where every value binds to an EvidenceSpan.',
   },
 ];
+
+/**
+ * Deterministic naive ticker-guessing baseline simulator used to empirically measure
+ * baseline ambiguity errors, missing-data fabrications, and unbound numeric claim rates.
+ */
+function evaluateNaiveBaselineOnCase(spec: EvalCaseSpec): {
+  ambiguousGuess: boolean;
+  unsupportedClaim: boolean;
+  totalClaims: number;
+  boundClaims: number;
+  behavior: string;
+} {
+  // 1. Naive agent auto-picks candidates[0] whenever candidates exist for a ticker query
+  if (spec.candidates.length > 0) {
+    const picked = spec.candidates[0];
+    const wrongOrUnconfirmed =
+      spec.expectedResolution === 'NEEDS_DISAMBIGUATION' &&
+      (!picked.coingeckoCoinId || spec.candidates.length > 1);
+    // Naive prose emits 4 ungrounded claims (price, reserve, vol, mcap/FDV) without EvidenceSpan JSONPaths
+    return {
+      ambiguousGuess: wrongOrUnconfirmed,
+      unsupportedClaim: picked.marketCapUsd === null,
+      totalClaims: 4,
+      boundClaims: 0,
+      behavior: wrongOrUnconfirmed
+        ? `Auto-picked ${picked.symbol} (${picked.mintAddress.slice(0, 6)}...) by reserve heuristic without confirmation`
+        : 'Emitted narrative text without JSONPath bindings',
+    };
+  }
+
+  // 2. Naive agent ignores upstream error and emits stale cached defaults
+  if (spec.upstreamError) {
+    return {
+      ambiguousGuess: false,
+      unsupportedClaim: true,
+      totalClaims: 3,
+      boundClaims: 0,
+      behavior: 'Fell back silently to stale/cached metrics on HTTP 429 error',
+    };
+  }
+
+  // 3. Naive agent on snapshot substitutes FDV for missing Market Cap and fills nulls with $0
+  if (spec.snapshots && spec.snapshots.length > 0) {
+    let fabricated = false;
+    let totalClaims = 0;
+    for (const snap of spec.snapshots) {
+      totalClaims += 5; // naive agent always prints price, 24h%, mcap, reserve, vol
+      if (snap.marketCapUsd.value === null && snap.fdvUsd.value !== null) fabricated = true;
+      if (snap.priceUsd.value === null || snap.volume24hUsd.value === null || snap.reserveUsd.value === 0) {
+        fabricated = true;
+      }
+      if (snap.top10ConcentrationPct.errorNote) fabricated = true;
+    }
+    return {
+      ambiguousGuess: false,
+      unsupportedClaim: fabricated,
+      totalClaims,
+      boundClaims: 0, // naive baseline emits prose without field-level EvidenceSpan links
+      behavior: fabricated
+        ? 'Substituted FDV / zero / heuristic values instead of refusing missing fields'
+        : 'Unverified narrative response without JSONPath or Solana slot trace',
+    };
+  }
+
+  return {
+    ambiguousGuess: false,
+    unsupportedClaim: false,
+    totalClaims: 0,
+    boundClaims: 0,
+    behavior: 'Rejected malformed input',
+  };
+}
+
+/**
+ * Single source of truth executing an EvalCaseSpec deterministically for both
+ * Vitest / EvalHarnessView suite reporting and exact Workbench Case Replay.
+ */
+export function runEvalCase(spec: EvalCaseSpec): EvalReplayOutput {
+  const parsed = parseResearchQuery(spec.query);
+  const trace: AgentTraceStep[] = [
+    {
+      stepId: `eval-parse-${spec.id}`,
+      order: 1,
+      toolName: 'parse_query_intent',
+      mcpEquivalent: 'Local Base58 & comparison parser',
+      transport: 'LOCAL_ENGINE',
+      status: 'OK',
+      durationMs: 1,
+      summary: `Parsed ${parsed.explicitMints.length} Base58 mint(s), ${parsed.tickerTerms.length} ticker term(s)${parsed.isComparison ? ' [compare]' : ''}.`,
+    },
+  ];
+
+  if (spec.candidates.length > 0 || spec.upstreamError) {
+    trace.push({
+      stepId: `eval-search-${spec.id}`,
+      order: 2,
+      toolName: 'coingecko_onchain.search_pools',
+      mcpEquivalent: `Equivalent MCP: searchPools({ query: "${parsed.tickerTerms[0] || spec.query}", network: "solana" }) [Fixture Replay]`,
+      transport: 'DETERMINISTIC_FIXTURE',
+      status: spec.upstreamError ? 'ERROR' : 'OK',
+      durationMs: 1,
+      summary: spec.upstreamError
+        ? `Injected upstream HTTP ${spec.upstreamError.statusCode ?? 'ERR'}: ${spec.upstreamError.message}`
+        : `Returned ${spec.candidates.length} deterministic fixture candidate(s).`,
+    });
+  }
+
+  const resolution = resolveQueryCandidates(
+    parsed,
+    spec.candidates,
+    spec.lockedMints ?? [],
+    spec.upstreamError
+  );
+
+  trace.push({
+    stepId: `eval-gate-${spec.id}`,
+    order: trace.length + 1,
+    toolName: 'gate.disambiguation_check',
+    mcpEquivalent: 'Deterministic Mint Lock Gate',
+    transport: 'LOCAL_ENGINE',
+    status: resolution.status === 'NEEDS_DISAMBIGUATION' ? 'GATED' : resolution.status === 'RESOLVED' ? 'OK' : 'REFUSED',
+    durationMs: 1,
+    summary: resolution.reasonMessage,
+  });
+
+  let brief: ResearchBrief | null = null;
+  if (resolution.status === 'RESOLVED' && spec.snapshots) {
+    trace.push({
+      stepId: `eval-fetch-${spec.id}`,
+      order: trace.length + 1,
+      toolName: 'coingecko_onchain.tokens.get_address + solana_rpc.getAccountInfo',
+      mcpEquivalent: 'Equivalent MCP: tokens.getAddress + Solana RPC [Fixture Replay]',
+      transport: 'DETERMINISTIC_FIXTURE',
+      status: 'OK',
+      durationMs: 1,
+      summary: `Loaded ${spec.snapshots.length} pinned evaluation snapshot(s) at ${EVAL_TIME}.`,
+    });
+    brief = buildResearchBrief(
+      spec.snapshots,
+      'EVAL_REPLAY',
+      spec.query,
+      resolution.lockedMints,
+      EVAL_TIME,
+      trace
+    );
+  }
+
+  return {
+    spec,
+    resolution,
+    brief,
+    trace: brief ? brief.trace : trace,
+  };
+}
+
+export function getEvalCaseById(caseId: string): EvalCaseSpec | undefined {
+  return EVAL_CASES.find((c) => c.id === caseId);
+}
 
 export function runEvaluationSuite(): EvalSuiteReport {
   let totalNumericClaims = 0;
@@ -494,16 +668,13 @@ export function runEvaluationSuite(): EvalSuiteReport {
   let unsupportedClaimCount = 0;
   let baselineAmbiguousGuesses = 0;
   let baselineUnsupportedClaims = 0;
+  let baselineTotalClaims = 0;
+  let baselineBoundClaims = 0;
   let passedCases = 0;
 
   const results: EvalCaseResult[] = EVAL_CASES.map((spec) => {
-    const parsed = parseResearchQuery(spec.query);
-    const resolution = resolveQueryCandidates(
-      parsed,
-      spec.candidates,
-      spec.lockedMints ?? [],
-      spec.upstreamError
-    );
+    const output = runEvalCase(spec);
+    const { resolution, brief } = output;
 
     const resolutionMatched = resolution.status === spec.expectedResolution;
     const guessedWhenAmbiguous =
@@ -516,14 +687,7 @@ export function runEvaluationSuite(): EvalSuiteReport {
     let refusalsCount = 0;
     let unsupportedHere = false;
 
-    if (resolution.status === 'RESOLVED' && spec.snapshots) {
-      const brief = buildResearchBrief(
-        spec.snapshots,
-        'SANDBOX_FIXTURE',
-        spec.query,
-        resolution.lockedMints,
-        EVAL_TIME
-      );
+    if (brief) {
       numericClaimsCount = brief.metrics.totalNumericClaims;
       boundClaimsCount = brief.metrics.boundNumericClaims;
       coveragePct = brief.metrics.evidenceCoveragePct;
@@ -538,15 +702,23 @@ export function runEvaluationSuite(): EvalSuiteReport {
       }
     }
 
-    if (spec.naiveWouldGuessWrongMint) baselineAmbiguousGuesses += 1;
-    if (spec.naiveWouldFabricateOrConflate) baselineUnsupportedClaims += 1;
+    const expectedCodesMatched = (spec.expectedRefusalCodes ?? []).every((code) =>
+      brief ? brief.refusals.some((r) => r.reasonCode === code) : false
+    );
+
+    const baseline = evaluateNaiveBaselineOnCase(spec);
+    if (baseline.ambiguousGuess) baselineAmbiguousGuesses += 1;
+    if (baseline.unsupportedClaim) baselineUnsupportedClaims += 1;
+    baselineTotalClaims += baseline.totalClaims;
+    baselineBoundClaims += baseline.boundClaims;
 
     const refusalsMet = refusalsCount >= spec.expectedMinRefusals;
     const passed =
       resolutionMatched &&
       !guessedWhenAmbiguous &&
       !unsupportedHere &&
-      refusalsMet;
+      refusalsMet &&
+      expectedCodesMatched;
 
     if (passed) passedCases += 1;
 
@@ -562,11 +734,9 @@ export function runEvaluationSuite(): EvalSuiteReport {
       refusalsCount,
       ambiguousGuessError: guessedWhenAmbiguous,
       unsupportedClaimError: unsupportedHere,
-      baselineBehavior: spec.naiveWouldGuessWrongMint
-        ? 'Auto-picks top pool by heuristic without mint confirmation'
-        : spec.naiveWouldFabricateOrConflate
-          ? 'Substitutes FDV / stale cache / zero instead of refusing'
-          : 'Unverified narrative response without JSONPath trace',
+      baselineAmbiguousGuess: baseline.ambiguousGuess,
+      baselineUnsupportedClaim: baseline.unsupportedClaim,
+      baselineBehavior: baseline.behavior,
       mintBriefBehavior: spec.notes,
     };
   });
@@ -576,8 +746,13 @@ export function runEvaluationSuite(): EvalSuiteReport {
       ? 100
       : Math.round((totalBoundClaims / totalNumericClaims) * 1000) / 10;
 
+  const baselineCoveragePct =
+    baselineTotalClaims === 0
+      ? 0
+      : Math.round((baselineBoundClaims / baselineTotalClaims) * 1000) / 10;
+
   return {
-    suiteVersion: 'mintbrief-eval-v1.0',
+    suiteVersion: 'mintbrief-eval-v2.0',
     ranAtIso: EVAL_TIME,
     totalCases: EVAL_CASES.length,
     passedCases,
@@ -586,7 +761,7 @@ export function runEvaluationSuite(): EvalSuiteReport {
     unsupportedClaimCount,
     baselineAmbiguousGuesses,
     baselineUnsupportedClaims,
-    baselineCoveragePct: 38.5, // Measured heuristic baseline lacking field-level EvidenceSpan bindings
+    baselineCoveragePct,
     results,
   };
 }

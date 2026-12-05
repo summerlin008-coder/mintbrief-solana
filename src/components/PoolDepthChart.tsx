@@ -32,6 +32,13 @@ export function PoolDepthChart({
   const plotBottom = layout.height - layout.padBottom;
   const midUsd = layout.maxValueUsd / 2;
 
+  const activePool =
+    pools.find((p) => selectedEvidenceId === `pool-${p.poolAddress}`) || pools[0];
+  const activeTurnover =
+    activePool?.reserveUsd && activePool.reserveUsd > 0 && activePool.volume24hUsd !== null
+      ? `${(activePool.volume24hUsd / activePool.reserveUsd).toFixed(2)}x`
+      : 'N/A';
+
   return (
     <div className="surface-panel" style={{ padding: 14 }}>
       <div
@@ -49,10 +56,17 @@ export function PoolDepthChart({
             {symbol} Top Solana Pool Reserves vs 24h Volume
           </h3>
           <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            Click any pool bar to inspect pool reserve and volume provenance.
+            Click any pool bar to inspect exact <span className="mono">included[idx]</span> JSONPath.
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
+          {activePool && (
+            <span className="tag mono" style={{ fontSize: 11 }}>
+              {activePool.pairName} ({activePool.dexName}):{' '}
+              {activePool.reserveUsd !== null ? formatCompactUsd(activePool.reserveUsd) : 'Null'} ·{' '}
+              {activeTurnover}
+            </span>
+          )}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#5eead4' }}>
             <span
               style={{
@@ -75,7 +89,7 @@ export function PoolDepthChart({
                 display: 'inline-block',
               }}
             />
-            24h Volume USD
+            24h Vol
           </span>
         </div>
       </div>
@@ -89,7 +103,12 @@ export function PoolDepthChart({
         {/* Y-Axis gridlines */}
         {[0, 0.5, 1].map((tick) => {
           const y = layout.padTop + (plotBottom - layout.padTop) * (1 - tick);
-          const labelVal = tick === 0 ? '$0' : tick === 0.5 ? formatCompactUsd(midUsd) : formatCompactUsd(layout.maxValueUsd);
+          const labelVal =
+            tick === 0
+              ? '$0'
+              : tick === 0.5
+                ? formatCompactUsd(midUsd)
+                : formatCompactUsd(layout.maxValueUsd);
           return (
             <g key={tick}>
               <line
@@ -118,16 +137,21 @@ export function PoolDepthChart({
           const volWidth = Math.max(8, bar.barWidth * 0.38);
           const volX = bar.x + bar.barWidth - volWidth;
           const volY = plotBottom - bar.volumeOverlayHeight;
+          const poolObj = pools.find((p) => p.poolAddress === bar.poolAddress);
+          const resFormatted =
+            bar.reserveUsd !== null ? formatCompactUsd(bar.reserveUsd) : 'Null';
+          const volFormatted =
+            bar.volume24hUsd !== null ? formatCompactUsd(bar.volume24hUsd) : 'Null';
           const poolSpan: EvidenceSpan = {
             claimId: `pool-${bar.poolAddress}`,
             claimLabel: `${bar.pairName} (${bar.dexName}) Pool Reserve & Volume`,
             mintAddress,
             sourceTransport: 'GECKOTERMINAL_ONCHAIN_V2',
-            endpoint: pools.find((p) => p.poolAddress === bar.poolAddress)?.endpoint || '',
-            jsonPath: `included[pool=${shortAddress(bar.poolAddress)}].attributes.{reserve_in_usd,volume_usd.h24}`,
-            rawValue: `reserve=${bar.reserveUsd} | h24_vol=${bar.volume24hUsd}`,
-            formattedValue: `${formatCompactUsd(bar.reserveUsd)} reserve / ${formatCompactUsd(bar.volume24hUsd)} vol`,
-            fetchedAtIso: pools[0]?.fetchedAtIso || new Date().toISOString(),
+            endpoint: poolObj?.endpoint || '',
+            jsonPath: `included[${bar.rawPoolIndex}].attributes.{reserve_in_usd,volume_usd.h24} [pool=${shortAddress(bar.poolAddress)}]`,
+            rawValue: `reserve=${bar.reserveUsd ?? 'null'} | h24_vol=${bar.volume24hUsd ?? 'null'} | created=${poolObj?.poolCreatedAt ?? 'null'}`,
+            formattedValue: `${resFormatted} res / ${volFormatted} vol`,
+            fetchedAtIso: poolObj?.fetchedAtIso || new Date().toISOString(),
             requestSummary: `GET top_pools include for ${mintAddress}`,
             mcpEquivalentSnippet: `await client.onchain.networks.pools.getAddress({ network: "solana", address: "${bar.poolAddress}" })`,
           };
@@ -183,10 +207,11 @@ export function PoolDepthChart({
                 x={bar.x + bar.barWidth / 2}
                 y={plotBottom + 28}
                 textAnchor="middle"
-                fill="#64748b"
+                fill="#94a3b8"
                 fontSize={9}
+                fontFamily="JetBrains Mono, monospace"
               >
-                {bar.dexName.slice(0, 11)}
+                {`${bar.dexName.slice(0, 10)} · ${shortAddress(bar.poolAddress, 3, 3)}`}
               </text>
             </g>
           );

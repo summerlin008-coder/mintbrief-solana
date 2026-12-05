@@ -1,6 +1,6 @@
-import { Activity, KeyRound, Save, Terminal } from 'lucide-react';
+import { Activity, KeyRound, Play, Save, Terminal } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { ApiSettings } from '../services/coingeckoLive';
+import { type ApiSettings, executeOptionalMcpBridgeCall } from '../services/coingeckoLive';
 import { getTransportLogs, subscribeTransportLogs } from '../services/transportLog';
 
 interface TransportMcpViewProps {
@@ -13,7 +13,10 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
   const [apiKey, setApiKey] = useState(settings.coingeckoApiKey);
   const [plan, setPlan] = useState<'demo' | 'pro'>(settings.coingeckoPlan);
   const [rpcUrl, setRpcUrl] = useState(settings.solanaRpcUrl);
+  const [mcpBridgeUrl, setMcpBridgeUrl] = useState(settings.coingeckoMcpBridgeUrl);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [mcpTestOutput, setMcpTestOutput] = useState<string | null>(null);
+  const [mcpTesting, setMcpTesting] = useState(false);
 
   useEffect(() => {
     return subscribeTransportLogs(() => setLogs([...getTransportLogs()]));
@@ -24,9 +27,30 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
       coingeckoApiKey: apiKey.trim(),
       coingeckoPlan: plan,
       solanaRpcUrl: rpcUrl.trim() || 'https://solana-rpc.publicnode.com',
+      coingeckoMcpBridgeUrl: mcpBridgeUrl.trim(),
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 1800);
+  };
+
+  const handleTestMcpBridge = async () => {
+    if (!mcpBridgeUrl.trim()) {
+      setMcpTestOutput(
+        'No CORS-enabled MCP Bridge URL configured. Public https://mcp.api.coingecko.com/mcp lacks browser CORS headers (OPTIONS 404); run `npm run mcp:probe` in Node to execute live Streamable HTTP MCP.'
+      );
+      return;
+    }
+    setMcpTesting(true);
+    const res = await executeOptionalMcpBridgeCall(
+      mcpBridgeUrl.trim(),
+      'async function run(client) { return await client.simple.tokenPrice.getID("solana", { contract_addresses: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", vs_currencies: "usd" }); }'
+    );
+    setMcpTesting(false);
+    setMcpTestOutput(
+      res.ok
+        ? `Live Streamable HTTP MCP Session ${res.sessionId}:\n${res.resultText?.slice(0, 400)}`
+        : `MCP Bridge call failed: ${res.error}`
+    );
   };
 
   return (
@@ -35,13 +59,12 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
       <div className="surface-panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <KeyRound size={17} color="#14b8a6" />
-          <h2 className="gate-title">CoinGecko API & Solana RPC Configuration</h2>
+          <h2 className="gate-title">CoinGecko API, MCP Bridge &amp; Solana RPC Configuration</h2>
         </div>
         <p className="gate-sub">
           Works keyless out-of-the-box via CORS-enabled CoinGecko Public API v3, GeckoTerminal
           Onchain v2, and Solana Mainnet RPC. Add an optional Demo/Pro key (stored only in local
-          browser storage, never bundled) to route directly through CoinGecko native on-chain
-          endpoints with higher rate limits.
+          browser storage, never bundled) or a CORS-enabled Streamable HTTP MCP proxy endpoint.
         </p>
 
         <div
@@ -92,33 +115,69 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
               onChange={(e) => setRpcUrl(e.target.value)}
             />
           </div>
+
+          <div className="kv-block">
+            <label className="kv-label" htmlFor="mcp-bridge-input">
+              Optional CORS MCP Bridge URL
+            </label>
+            <input
+              id="mcp-bridge-input"
+              type="text"
+              className="query-input"
+              value={mcpBridgeUrl}
+              onChange={(e) => setMcpBridgeUrl(e.target.value)}
+              placeholder="Leave empty unless running CORS proxy"
+            />
+          </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <button type="button" className="btn-primary" onClick={handleSave}>
             <Save size={14} />
             Save Runtime Config
           </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleTestMcpBridge}
+            disabled={mcpTesting}
+          >
+            <Play size={13} />
+            {mcpTesting ? 'Probing MCP...' : 'Test MCP Bridge'}
+          </button>
           {savedNotice && <span className="tag mint">Saved to browser localStorage</span>}
         </div>
+        {mcpTestOutput && (
+          <div className="well-panel mono" style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>
+            {mcpTestOutput}
+          </div>
+        )}
       </div>
 
       {/* CoinGecko MCP Integration Architecture */}
       <div className="surface-panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Terminal size={17} color="#14b8a6" />
-          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-            CoinGecko MCP Server Transport (CLI & Agent Runtime)
-          </h3>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Terminal size={17} color="#14b8a6" />
+            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+              CoinGecko Streamable HTTP MCP Protocol &amp; CLI Probe
+            </h3>
+          </div>
+          <span className="tag mint mono">Mcp-Session-Id + tools/call (execute)</span>
         </div>
         <p className="gate-sub">
           CoinGecko public MCP at https://mcp.api.coingecko.com/mcp uses Streamable HTTP with an
           Mcp-Session-Id handshake and does not emit browser CORS preflight headers. Browser sessions
-          execute live CORS-enabled CoinGecko REST endpoints directly, while agent hosts verify live
-          MCP parity via the included CLI probe:
+          execute live CORS-enabled CoinGecko REST endpoints directly (labeled honestly as REST),
+          while CLI/agent runtimes execute live Streamable HTTP MCP via:
         </p>
         <div className="well-panel mono" style={{ fontSize: 12, color: '#5eead4' }}>
           npm run mcp:probe
+        </div>
+        <div className="well-panel mono" style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+          {`POST https://mcp.api.coingecko.com/mcp
+1) initialize -> returns Mcp-Session-Id header
+2) tools/call { name: "execute", arguments: { code: "client.simple.tokenPrice.getID('solana', ...)" } }`}
         </div>
       </div>
 

@@ -1,11 +1,26 @@
-export type DataMode = 'LIVE_API' | 'SANDBOX_FIXTURE';
+export type DataMode = 'LIVE_API' | 'SANDBOX_FIXTURE' | 'EVAL_REPLAY';
 
 export type SourceTransport =
   | 'COINGECKO_API_V3'
   | 'GECKOTERMINAL_ONCHAIN_V2'
   | 'COINGECKO_PRO_ONCHAIN'
+  | 'COINGECKO_MCP_STREAMABLE'
   | 'SOLANA_MAINNET_RPC'
-  | 'DETERMINISTIC_FIXTURE';
+  | 'DETERMINISTIC_FIXTURE'
+  | 'DERIVED_ENGINE';
+
+export interface AgentTraceStep {
+  stepId: string;
+  order: number;
+  toolName: string;
+  mcpEquivalent: string;
+  transport: SourceTransport | 'LOCAL_ENGINE';
+  status: 'OK' | 'CACHE_HIT' | 'GATED' | 'REFUSED' | 'ERROR';
+  durationMs: number;
+  summary: string;
+  detail?: string;
+  linkedClaimIds?: string[];
+}
 
 export interface EvidenceSpan {
   claimId: string;
@@ -20,6 +35,10 @@ export interface EvidenceSpan {
   solanaSlot?: number;
   requestSummary: string;
   mcpEquivalentSnippet: string;
+  sourceToolCallId?: string;
+  mcpExecutionNote?: string;
+  formulaExpression?: string;
+  inputEvidenceIds?: string[];
 }
 
 export type RefusalReasonCode =
@@ -29,7 +48,8 @@ export type RefusalReasonCode =
   | 'UPSTREAM_RATE_LIMIT'
   | 'UPSTREAM_ERROR'
   | 'RPC_UNAVAILABLE'
-  | 'ASYMMETRIC_COMPARISON';
+  | 'ASYMMETRIC_COMPARISON'
+  | 'SCOPE_MISMATCH_OR_ZERO_DENOM';
 
 export interface RefusalItem {
   refusalId: string;
@@ -63,18 +83,23 @@ export interface TokenCandidate {
   mintAuthorityStatus: AuthorityStatus;
   freezeAuthorityStatus: AuthorityStatus;
   matchReason: string;
+  matchType?: 'EXACT_SYMBOL' | 'FUZZY_MATCH';
+  rawPoolIndex?: number;
+  searchEndpoint?: string;
+  searchFetchedAtIso?: string;
 }
 
 export interface PoolLiquidityEntry {
   poolAddress: string;
   pairName: string;
   dexName: string;
-  reserveUsd: number;
-  volume24hUsd: number;
+  reserveUsd: number | null;
+  volume24hUsd: number | null;
   priceChange24hPct: number | null;
   poolCreatedAt: string | null;
   endpoint: string;
   fetchedAtIso: string;
+  rawPoolIndex: number;
 }
 
 export interface FieldObservation<T> {
@@ -88,6 +113,8 @@ export interface FieldObservation<T> {
   requestSummary: string;
   mcpEquivalentSnippet: string;
   errorNote?: string;
+  sourceToolCallId?: string;
+  scopeNote?: 'SOLANA_DEX' | 'GLOBAL_AGGREGATE' | 'SOLANA_ONCHAIN';
 }
 
 export interface NormalizedTokenSnapshot {
@@ -106,6 +133,7 @@ export interface NormalizedTokenSnapshot {
   totalSupplyUi: FieldObservation<number>;
   mintAuthority: FieldObservation<string | null>;
   freezeAuthority: FieldObservation<string | null>;
+  authorityFieldsPresent?: boolean;
   top10ConcentrationPct: FieldObservation<number>;
   topPools: PoolLiquidityEntry[];
 }
@@ -118,6 +146,28 @@ export interface BriefClaim {
   numericValueText: string;
   mintAddress: string;
   evidenceId: string;
+}
+
+export interface DerivedInsight {
+  insightId: string;
+  mintAddress: string;
+  symbol: string;
+  title: string;
+  formulaId:
+    | 'RESERVE_TO_MCAP_RATIO'
+    | 'DEX_TURNOVER_24H'
+    | 'FDV_OVERHANG_AND_FLOAT'
+    | 'SAMPLED_VENUE_HHI'
+    | 'AUTHORITY_AND_DEPTH_POSTURE'
+    | 'PAIRWISE_DEPTH_VERDICT';
+  formulaExpression: string;
+  formattedValue: string;
+  status: 'VERIFIED' | 'CAUTION' | 'REFUSED';
+  verdictText: string;
+  guardrailNote: string;
+  evidenceId?: string;
+  inputEvidenceIds: string[];
+  refusal?: RefusalItem;
 }
 
 export interface ComparisonRow {
@@ -138,10 +188,12 @@ export interface ResearchBrief {
   lockedMints: string[];
   generatedAtIso: string;
   snapshots: NormalizedTokenSnapshot[];
+  insights: DerivedInsight[];
   claims: BriefClaim[];
   refusals: RefusalItem[];
   evidenceMap: Record<string, EvidenceSpan>;
   comparisons: ComparisonRow[];
+  trace: AgentTraceStep[];
   metrics: {
     totalNumericClaims: number;
     boundNumericClaims: number;
