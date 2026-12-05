@@ -65,29 +65,23 @@ button {
   position: sticky;
   top: 0;
   z-index: 30;
+  min-height: 52px;
+  padding: 0 20px;
   background-color: rgba(10, 13, 16, 0.94);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
 }
 
-.topbar-row-primary {
-  height: 52px;
-  padding: 0 20px;
+.topbar-right {
+  margin-left: auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.mobile-nav {
-  display: none;
-}
-
-.topbar-left {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  min-width: 0;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .brand-link {
@@ -142,13 +136,6 @@ button {
   color: var(--text-primary);
   background-color: var(--bg-surface);
   border-color: var(--border-hairline);
-}
-
-.topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-shrink: 0;
 }
 
 .status-pill {
@@ -763,25 +750,30 @@ button {
 }
 
 @media (max-width: 767px) {
-  .topbar-row-primary {
-    height: 48px;
-    padding: 0 12px;
+  .topbar {
+    padding: 8px 12px;
     gap: 8px;
   }
 
-  .desktop-nav {
-    display: none;
+  .brand-link {
+    order: 1;
   }
 
-  .mobile-nav {
-    display: flex;
-    padding: 0 12px 8px;
+  .topbar-right {
+    order: 2;
+    margin-left: auto;
     gap: 6px;
+  }
+
+  .nav-tabs {
+    order: 3;
+    flex-basis: 100%;
     border-top: 1px solid var(--border-hairline);
     padding-top: 6px;
+    gap: 6px;
   }
 
-  .mobile-nav .nav-tab {
+  .nav-tabs .nav-tab {
     flex: 1;
     text-align: center;
     padding: 5px 8px;

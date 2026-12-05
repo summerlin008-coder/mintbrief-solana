@@ -104,6 +104,15 @@ function getCgV3Base(settings: ApiSettings): {
   };
 }
 
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
 function parseFinite(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
   const num = typeof val === 'number' ? val : Number(val);
@@ -130,11 +139,22 @@ async function fetchJsonWithLog<T>(
     .join('; ');
   const summary = redactRequestSummary(`GET ${url} [${headerNames}]`);
 
-  let res: Response;
-  try {
-    res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Network fetch failure';
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+
+  if (!res) {
+    const msg = lastErr instanceof Error ? lastErr.message : 'Network fetch failure';
     recordTransportLog({
       timestampIso: new Date().toISOString(),
       transport,
@@ -343,8 +363,10 @@ export async function searchSolanaCandidates(
       continue;
     }
 
-    const symbol = tokenMeta?.symbol || pool.attributes?.name?.split('/')[0]?.trim() || 'UNKNOWN';
-    const name = tokenMeta?.name || symbol;
+    const symbol = decodeHtmlEntities(
+      tokenMeta?.symbol || pool.attributes?.name?.split('/')[0]?.trim() || 'UNKNOWN'
+    );
+    const name = decodeHtmlEntities(tokenMeta?.name || symbol);
     const dexId = pool.relationships?.dex?.data?.id || '';
     const topDexName = includedDex.get(dexId) || dexId || null;
 
@@ -576,8 +598,8 @@ export async function fetchLiveTokenSnapshot(
 
   return {
     mintAddress,
-    symbol: attrs.symbol || 'UNKNOWN',
-    name: attrs.name || attrs.symbol || mintAddress,
+    symbol: decodeHtmlEntities(attrs.symbol || 'UNKNOWN'),
+    name: decodeHtmlEntities(attrs.name || attrs.symbol || mintAddress),
     coingeckoCoinId: attrs.coingecko_coin_id ?? null,
     imageUrl: attrs.image_url ?? null,
     decimals: {
