@@ -195,16 +195,20 @@ export function BriefView({
                     )}
                   </div>
                   <div
+                    className="mint-address-row"
                     style={{
                       display: 'flex',
                       alignItems: 'center',
+                      flexWrap: 'wrap',
                       gap: 6,
                       fontSize: 12,
                       color: 'var(--text-secondary)',
                       marginTop: 2,
                     }}
                   >
-                    <span className="mono">{snap.mintAddress}</span>
+                    <span className="mono mint-full-addr" title={snap.mintAddress}>
+                      {snap.mintAddress}
+                    </span>
                     <button
                       type="button"
                       className="btn-secondary"
@@ -383,6 +387,7 @@ export function BriefView({
               symbol={snap.symbol}
               mintAddress={snap.mintAddress}
               pools={snap.topPools}
+              selectedEvidenceId={selectedEvidenceId}
               onInspectPoolEvidence={onSelectEvidence}
             />
           </div>

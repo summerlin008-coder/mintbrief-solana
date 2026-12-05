@@ -34,13 +34,20 @@ const PRESETS = [
     mode: 'LIVE_API' as DataMode,
   },
   {
+    label: 'Live Compare: BONK vs TRUMP',
+    query:
+      'Compare DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263 vs 6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN',
+    mode: 'LIVE_API' as DataMode,
+  },
+  {
     label: 'Null Mcap Refusal: TAIL',
     query: '7xTaikMint1111111111111111111111111111111111',
     mode: 'SANDBOX_FIXTURE' as DataMode,
   },
   {
-    label: 'Compare TRUMP vs TAIL',
-    query: 'Compare 6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN vs 7xTaikMint1111111111111111111111111111111111',
+    label: 'Asymmetric Compare (Sandbox)',
+    query:
+      'Compare 6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN vs 7xTaikMint1111111111111111111111111111111111',
     mode: 'SANDBOX_FIXTURE' as DataMode,
   },
 ];
@@ -75,6 +82,13 @@ export function App() {
       forceFresh = false
     ) => {
       const trimmed = rawQuery.trim();
+      if (typeof window !== 'undefined' && trimmed) {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('q', explicitLockMints.length > 0 ? explicitLockMints.join(' ') : trimmed);
+        if (targetMode === 'SANDBOX_FIXTURE') nextUrl.searchParams.set('mode', 'sandbox');
+        else nextUrl.searchParams.delete('mode');
+        window.history.replaceState(null, '', nextUrl.toString());
+      }
       const parsed = parseResearchQuery(trimmed);
       setLoading(true);
       setBrief(null);
@@ -145,8 +159,17 @@ export function App() {
   );
 
   useEffect(() => {
-    void executeInspection('TRUMP', [], 'LIVE_API');
-    // Run initial live ambiguous-ticker inspection once on mount
+    const params = new URLSearchParams(window.location.search);
+    const urlQuery = params.get('q');
+    const urlMode = params.get('mode') === 'sandbox' ? 'SANDBOX_FIXTURE' : 'LIVE_API';
+    if (urlQuery && urlQuery.trim()) {
+      setQueryInput(urlQuery);
+      setDataMode(urlMode);
+      void executeInspection(urlQuery, [], urlMode);
+    } else {
+      void executeInspection('TRUMP', [], 'LIVE_API');
+    }
+    // Run initial inspection once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -166,80 +189,106 @@ export function App() {
 
   return (
     <div>
-      {/* Sticky Single-Row Top Bar (52px) */}
+      {/* Sticky Single-Row Top Bar on Desktop, Clean 2-Tier on Mobile */}
       <header className="topbar">
-        <div className="topbar-left">
-          <a
-            href="#top"
-            className="brand-link"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('workbench');
-            }}
-          >
-            <img
-              src="./mintbrief-emblem.jpg"
-              alt="MintBrief emblem"
-              width={28}
-              height={28}
-              className="brand-emblem"
-            />
-            <span className="brand-title">MintBrief</span>
-          </a>
+        <div className="topbar-row-primary">
+          <div className="topbar-left">
+            <a
+              href="#top"
+              className="brand-link"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('workbench');
+              }}
+            >
+              <img
+                src="./mintbrief-emblem.jpg"
+                alt="MintBrief emblem"
+                width={28}
+                height={28}
+                className="brand-emblem"
+              />
+              <span className="brand-title">MintBrief</span>
+            </a>
 
-          <nav className="nav-tabs" aria-label="Workspace sections">
+            <nav className="nav-tabs desktop-nav" aria-label="Workspace sections">
+              <button
+                type="button"
+                className={`nav-tab ${activeTab === 'workbench' ? 'active' : ''}`}
+                onClick={() => setActiveTab('workbench')}
+              >
+                Workbench
+              </button>
+              <button
+                type="button"
+                className={`nav-tab ${activeTab === 'eval' ? 'active' : ''}`}
+                onClick={() => setActiveTab('eval')}
+              >
+                Eval Harness
+              </button>
+              <button
+                type="button"
+                className={`nav-tab ${activeTab === 'transport' ? 'active' : ''}`}
+                onClick={() => setActiveTab('transport')}
+              >
+                Transport & MCP
+              </button>
+            </nav>
+          </div>
+
+          <div className="topbar-right">
+            <span
+              className={`status-pill ${dataMode === 'LIVE_API' ? 'live' : 'sandbox'}`}
+              title="Active telemetry mode"
+            >
+              <span className="dot-indicator" />
+              {dataMode === 'LIVE_API' ? 'LIVE API' : 'SANDBOX'}
+            </span>
+
             <button
               type="button"
-              className={`nav-tab ${activeTab === 'workbench' ? 'active' : ''}`}
-              onClick={() => setActiveTab('workbench')}
+              className="btn-secondary"
+              onClick={() => setKeyModalOpen(true)}
+              title="Configure optional CoinGecko Demo/Pro API Key"
             >
-              Workbench
+              <KeyRound size={13} />
+              {settings.coingeckoApiKey ? 'CG Key' : 'API Key'}
             </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'eval' ? 'active' : ''}`}
-              onClick={() => setActiveTab('eval')}
+
+            <a
+              href="https://www.coingecko.com/en/api"
+              target="_blank"
+              rel="noreferrer"
+              className="cg-badge"
             >
-              Eval Harness
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'transport' ? 'active' : ''}`}
-              onClick={() => setActiveTab('transport')}
-            >
-              Transport & MCP
-            </button>
-          </nav>
+              Data by CoinGecko API
+            </a>
+          </div>
         </div>
 
-        <div className="topbar-right">
-          <span
-            className={`status-pill ${dataMode === 'LIVE_API' ? 'live' : 'sandbox'}`}
-            title="Active telemetry mode"
-          >
-            <span className="dot-indicator" />
-            {dataMode === 'LIVE_API' ? 'LIVE API' : 'EVAL SANDBOX'}
-          </span>
-
+        <nav className="nav-tabs mobile-nav" aria-label="Mobile workspace sections">
           <button
             type="button"
-            className="btn-secondary"
-            onClick={() => setKeyModalOpen(true)}
-            title="Configure optional CoinGecko Demo/Pro API Key"
+            className={`nav-tab ${activeTab === 'workbench' ? 'active' : ''}`}
+            onClick={() => setActiveTab('workbench')}
           >
-            <KeyRound size={13} />
-            {settings.coingeckoApiKey ? 'CG Key Set' : 'API Key'}
+            Workbench
           </button>
-
-          <a
-            href="https://www.coingecko.com/en/api"
-            target="_blank"
-            rel="noreferrer"
-            className="cg-badge"
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === 'eval' ? 'active' : ''}`}
+            onClick={() => setActiveTab('eval')}
           >
-            Data by CoinGecko API
-          </a>
-        </div>
+            Eval Harness
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === 'transport' ? 'active' : ''}`}
+            onClick={() => setActiveTab('transport')}
+          >
+            Transport & MCP
+          </button>
+        </nav>
       </header>
 
       {/* Main Content */}

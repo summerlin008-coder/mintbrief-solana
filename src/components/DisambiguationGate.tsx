@@ -42,7 +42,7 @@ export function DisambiguationGate({
 
   return (
     <section className="gate-banner warn" aria-label="Mint Disambiguation Gate">
-      <div className="gate-header">
+      <div className="gate-header" style={{ flexWrap: 'wrap' }}>
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <AlertTriangle size={18} color="#f59e0b" />
@@ -52,7 +52,7 @@ export function DisambiguationGate({
             {reasonMessage} Query: <span className="mono">{query}</span>.{' '}
             {isComparison
               ? 'Select 2 Solana mint addresses to run a verified comparison.'
-              : 'Lock 1 exact mint address to generate a verified brief, or select 2 to compare.'}
+              : 'Lock 1 exact mint address for a verified brief, or check 2 to compare.'}
           </p>
         </div>
         {selectedMints.length > 0 && (
@@ -68,17 +68,16 @@ export function DisambiguationGate({
       </div>
 
       <div className="table-scroll">
-        <table className="data-table">
+        <table className="data-table disambig-table">
           <thead>
             <tr>
-              <th style={{ width: 40 }}>Pick</th>
+              <th style={{ width: 34 }}>Pick</th>
               <th>Token</th>
-              <th>Solana Mint Address</th>
-              <th>CoinGecko Status</th>
+              <th>Solana Mint</th>
+              <th>CoinGecko</th>
               <th>Price USD</th>
-              <th>Pool Reserve</th>
-              <th>24h Volume</th>
-              <th>Action</th>
+              <th>Reserve / 24h Vol</th>
+              <th style={{ textAlign: 'right' }}>Confirm</th>
             </tr>
           </thead>
           <tbody>
@@ -94,7 +93,7 @@ export function DisambiguationGate({
                       onChange={() => toggleSelect(cand.mintAddress)}
                     />
                   </td>
-                  <td>
+                  <td style={{ maxWidth: 165 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       {cand.imageUrl ? (
                         <img
@@ -105,41 +104,29 @@ export function DisambiguationGate({
                           style={{ borderRadius: '50%', flexShrink: 0 }}
                         />
                       ) : (
-                        <div
-                          style={{
-                            width: 22,
-                            height: 22,
-                            borderRadius: '50%',
-                            background: '#1e2732',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontSize: 10,
-                            flexShrink: 0,
-                          }}
-                        >
-                          {cand.symbol.slice(0, 2)}
-                        </div>
+                        <div className="token-fallback-avatar">{cand.symbol.slice(0, 2)}</div>
                       )}
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{cand.symbol}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{cand.name}</div>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>{cand.symbol}</div>
+                        <div className="clamp-1-line" title={cand.name}>
+                          {cand.name}
+                        </div>
                       </div>
                     </div>
                   </td>
                   <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span className="mono" title={cand.mintAddress}>
-                        {shortAddress(cand.mintAddress, 6, 6)}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <span className="mono" style={{ fontSize: 12 }} title={cand.mintAddress}>
+                        {shortAddress(cand.mintAddress, 4, 4)}
                       </span>
                       <button
                         type="button"
                         className="btn-secondary"
-                        style={{ padding: '2px 6px' }}
+                        style={{ padding: '2px 5px' }}
                         onClick={() => handleCopy(cand.mintAddress)}
                         title="Copy full Solana mint address"
                       >
-                        {copiedMint === cand.mintAddress ? <Check size={12} /> : <Copy size={12} />}
+                        {copiedMint === cand.mintAddress ? <Check size={11} /> : <Copy size={11} />}
                       </button>
                       <a
                         href={`https://solscan.io/token/${cand.mintAddress}`}
@@ -148,18 +135,20 @@ export function DisambiguationGate({
                         title="Verify on Solscan"
                         style={{ color: 'var(--text-muted)' }}
                       >
-                        <ExternalLink size={12} />
+                        <ExternalLink size={11} />
                       </a>
                     </div>
                   </td>
                   <td>
                     {cand.coingeckoCoinId ? (
-                      <span className="tag mint">{cand.coingeckoCoinId}</span>
+                      <span className="tag mint slug-truncate" title={cand.coingeckoCoinId}>
+                        {cand.coingeckoCoinId}
+                      </span>
                     ) : (
                       <span className="tag warn">Unmapped Pool</span>
                     )}
                   </td>
-                  <td className="mono">
+                  <td className="mono" style={{ fontSize: 12 }}>
                     {cand.priceUsd !== null ? (
                       <div>
                         <div>{formatUsdPrice(cand.priceUsd)}</div>
@@ -176,16 +165,14 @@ export function DisambiguationGate({
                       <span className="tag danger">Null</span>
                     )}
                   </td>
-                  <td className="mono">
-                    {cand.reserveUsd !== null ? formatCompactUsd(cand.reserveUsd) : 'Null'}
-                    {cand.topDexName && (
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cand.topDexName}</div>
-                    )}
+                  <td className="mono" style={{ fontSize: 12 }}>
+                    <div>{cand.reserveUsd !== null ? formatCompactUsd(cand.reserveUsd) : 'Null'}</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      Vol {cand.volume24hUsd !== null ? formatCompactUsd(cand.volume24hUsd) : 'Null'}
+                      {cand.topDexName ? ` (${cand.topDexName})` : ''}
+                    </div>
                   </td>
-                  <td className="mono">
-                    {cand.volume24hUsd !== null ? formatCompactUsd(cand.volume24hUsd) : 'Null'}
-                  </td>
-                  <td>
+                  <td style={{ textAlign: 'right' }}>
                     <button
                       type="button"
                       className="btn-primary"

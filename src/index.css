@@ -60,20 +60,27 @@ button {
   cursor: pointer;
 }
 
-/* Top Navigation Bar (<= 54px single row) */
+/* Top Navigation Bar (52px single row on desktop) */
 .topbar {
   position: sticky;
   top: 0;
   z-index: 30;
-  height: 52px;
   background-color: rgba(10, 13, 16, 0.94);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-hairline);
+}
+
+.topbar-row-primary {
+  height: 52px;
   padding: 0 20px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.mobile-nav {
+  display: none;
 }
 
 .topbar-left {
@@ -684,6 +691,47 @@ button {
   color: var(--text-muted);
 }
 
+/* Table text clamping & mint address wrapping */
+.token-fallback-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #1e2732;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.clamp-1-line {
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slug-truncate {
+  display: inline-block;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.disambig-table th,
+.disambig-table td {
+  padding: 9px 9px;
+}
+
+.mint-full-addr {
+  word-break: break-all;
+  min-width: 0;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1023px) {
   .workbench-grid {
@@ -714,14 +762,30 @@ button {
   }
 }
 
-@media (max-width: 640px) {
-  .topbar {
+@media (max-width: 767px) {
+  .topbar-row-primary {
+    height: 48px;
     padding: 0 12px;
     gap: 8px;
   }
 
-  .brand-title {
+  .desktop-nav {
     display: none;
+  }
+
+  .mobile-nav {
+    display: flex;
+    padding: 0 12px 8px;
+    gap: 6px;
+    border-top: 1px solid var(--border-hairline);
+    padding-top: 6px;
+  }
+
+  .mobile-nav .nav-tab {
+    flex: 1;
+    text-align: center;
+    padding: 5px 8px;
+    font-size: 12px;
   }
 
   .cg-badge {

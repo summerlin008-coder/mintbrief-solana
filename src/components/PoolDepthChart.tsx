@@ -7,6 +7,7 @@ interface PoolDepthChartProps {
   symbol: string;
   mintAddress: string;
   pools: PoolLiquidityEntry[];
+  selectedEvidenceId?: string | null;
   onInspectPoolEvidence: (span: EvidenceSpan) => void;
 }
 
@@ -14,9 +15,10 @@ export function PoolDepthChart({
   symbol,
   mintAddress,
   pools,
+  selectedEvidenceId,
   onInspectPoolEvidence,
 }: PoolDepthChartProps) {
-  const layout = computePoolChartLayout(pools, 640, 210);
+  const layout = computePoolChartLayout(pools, 640, 200);
 
   if (pools.length === 0) {
     return (
@@ -130,12 +132,25 @@ export function PoolDepthChart({
             mcpEquivalentSnippet: `await client.onchain.networks.pools.getAddress({ network: "solana", address: "${bar.poolAddress}" })`,
           };
 
+          const isSelected = selectedEvidenceId === poolSpan.claimId;
           return (
             <g
               key={bar.poolAddress}
               style={{ cursor: 'pointer' }}
               onClick={() => onInspectPoolEvidence(poolSpan)}
             >
+              {isSelected && (
+                <rect
+                  x={bar.x - 4}
+                  y={layout.padTop - 2}
+                  width={bar.barWidth + 8}
+                  height={plotBottom - layout.padTop + 4}
+                  rx={4}
+                  fill="rgba(20, 184, 166, 0.08)"
+                  stroke="#14b8a6"
+                  strokeWidth={1}
+                />
+              )}
               <rect
                 x={bar.x}
                 y={bar.y}
@@ -143,7 +158,7 @@ export function PoolDepthChart({
                 height={bar.barHeight}
                 rx={3}
                 fill="#14b8a6"
-                fillOpacity={0.85}
+                fillOpacity={isSelected ? 1 : 0.85}
               />
               <rect
                 x={volX}

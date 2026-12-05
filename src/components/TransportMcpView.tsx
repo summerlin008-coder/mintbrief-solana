@@ -23,7 +23,7 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
     onSaveSettings({
       coingeckoApiKey: apiKey.trim(),
       coingeckoPlan: plan,
-      solanaRpcUrl: rpcUrl.trim() || 'https://api.mainnet-beta.solana.com',
+      solanaRpcUrl: rpcUrl.trim() || 'https://solana-rpc.publicnode.com',
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 1800);

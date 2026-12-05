@@ -30,7 +30,7 @@ export class UpstreamServiceError extends Error {
 }
 
 const DEFAULT_SOLANA_RPC =
-  import.meta.env.VITE_SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com';
+  import.meta.env.VITE_SOLANA_RPC_URL || 'https://solana-rpc.publicnode.com';
 
 const CACHE_TTL_MS = 45_000;
 const responseCache = new Map<string, { expiresAt: number; data: unknown; fetchedAtIso: string }>();
@@ -527,31 +527,41 @@ export async function fetchLiveTokenSnapshot(
     rpcError = err instanceof Error ? err.message : 'Solana RPC account inspection failed';
   }
 
-  // Probe getTokenLargestAccounts; on public Solana RPC this commonly returns 429 on active tokens
-  // which MintBrief surfaces truthfully as an explicit RPC_UNAVAILABLE Refusal instead of guessing.
+  // Public keyless RPCs restrict indexed getTokenLargestAccounts calls.
+  // Only invoke automatically if user configured a custom RPC endpoint; otherwise
+  // emit an explicit honest refusal note with zero speculative numbers or 403 noise.
   let top10SharePct: number | null = null;
   let top10Raw: string | null = null;
   let top10Time = rpcTime;
   let top10Slot = rpcSlot;
   let top10Error: string | undefined;
 
-  try {
-    const largest = await solanaRpcCall<{
-      context: { slot: number };
-      value?: Array<{ uiAmount?: number | null }>;
-    }>(rpcUrl, 'getTokenLargestAccounts', [mintAddress]);
-    top10Time = largest.fetchedAtIso;
-    top10Slot = largest.slot ?? rpcSlot;
-    const accounts = largest.result?.value || [];
-    if (accounts.length > 0 && supplyUiVal && supplyUiVal > 0) {
-      const topSum = accounts.slice(0, 10).reduce((acc, row) => acc + (row.uiAmount || 0), 0);
-      top10SharePct = Math.min(100, (topSum / supplyUiVal) * 100);
-      top10Raw = `${topSum.toFixed(2)} / ${supplyUiVal.toFixed(2)}`;
-    } else {
-      top10Error = 'Solana RPC returned empty largest accounts list or zero supply.';
+  const isCustomRpc =
+    rpcUrl !== 'https://solana-rpc.publicnode.com' &&
+    rpcUrl !== 'https://api.mainnet-beta.solana.com';
+
+  if (isCustomRpc) {
+    try {
+      const largest = await solanaRpcCall<{
+        context: { slot: number };
+        value?: Array<{ uiAmount?: number | null }>;
+      }>(rpcUrl, 'getTokenLargestAccounts', [mintAddress]);
+      top10Time = largest.fetchedAtIso;
+      top10Slot = largest.slot ?? rpcSlot;
+      const accounts = largest.result?.value || [];
+      if (accounts.length > 0 && supplyUiVal && supplyUiVal > 0) {
+        const topSum = accounts.slice(0, 10).reduce((acc, row) => acc + (row.uiAmount || 0), 0);
+        top10SharePct = Math.min(100, (topSum / supplyUiVal) * 100);
+        top10Raw = `${topSum.toFixed(2)} / ${supplyUiVal.toFixed(2)}`;
+      } else {
+        top10Error = 'Solana RPC returned empty largest accounts list or zero supply.';
+      }
+    } catch (err) {
+      top10Error = err instanceof Error ? err.message : 'Solana RPC getTokenLargestAccounts unavailable';
     }
-  } catch (err) {
-    top10Error = err instanceof Error ? err.message : 'Solana RPC getTokenLargestAccounts unavailable';
+  } else {
+    top10Error =
+      'Indexed holder distribution requires a custom Solana RPC endpoint in Transport & MCP; omitted rather than estimated.';
   }
 
   const priceVal = parseFinite(attrs.price_usd) ?? parseFinite(simpleEntry?.usd);

@@ -17,6 +17,7 @@ export function ProvenanceRail({
   onCloseMobile,
 }: ProvenanceRailProps) {
   const [copiedProof, setCopiedProof] = useState(false);
+  const [copiedMd, setCopiedMd] = useState(false);
 
   const handleCopyProof = async () => {
     if (!selectedEvidence) return;
@@ -26,6 +27,31 @@ export function ProvenanceRail({
       setTimeout(() => setCopiedProof(false), 1600);
     } catch {
       setCopiedProof(false);
+    }
+  };
+
+  const handleCopyMarkdownBrief = async () => {
+    if (!brief) return;
+    const lines = [
+      `# MintBrief Audited Research Brief (${brief.proofDigest})`,
+      `Mode: ${brief.mode} | Coverage: ${brief.metrics.evidenceCoveragePct}% | Generated: ${brief.generatedAtIso}`,
+      '',
+      '## Verified Claims',
+      ...brief.claims.map((c) => `- **${c.label}**: ${c.text} [Source: ${brief.evidenceMap[c.evidenceId]?.jsonPath}]`),
+      '',
+      '## Explicit Refusals',
+      ...(brief.refusals.length > 0
+        ? brief.refusals.map((r) => `- **${r.reasonCode}**: ${r.message}`)
+        : ['- None (all queried fields resolved).']),
+      '',
+      'Data by CoinGecko API (https://www.coingecko.com/en/api) & Solana Mainnet RPC',
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedMd(true);
+      setTimeout(() => setCopiedMd(false), 1600);
+    } catch {
+      setCopiedMd(false);
     }
   };
 
@@ -122,10 +148,16 @@ export function ProvenanceRail({
               {copiedProof ? 'Copied Proof JSON' : 'Copy Proof JSON'}
             </button>
             {brief && (
-              <button type="button" className="btn-secondary" onClick={handleDownloadBriefJson}>
-                <Download size={13} />
-                Export Audited Brief
-              </button>
+              <>
+                <button type="button" className="btn-secondary" onClick={handleCopyMarkdownBrief}>
+                  {copiedMd ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedMd ? 'Copied Markdown' : 'Copy Brief MD'}
+                </button>
+                <button type="button" className="btn-secondary" onClick={handleDownloadBriefJson}>
+                  <Download size={13} />
+                  Export JSON
+                </button>
+              </>
             )}
           </div>
         </>
