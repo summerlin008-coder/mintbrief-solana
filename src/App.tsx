@@ -1,11 +1,12 @@
 import { AlertTriangle, FlaskConical, KeyRound, RefreshCw, Search, ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentTraceBar } from './components/AgentTraceBar';
 import { BriefView } from './components/BriefView';
 import { DisambiguationGate } from './components/DisambiguationGate';
 import { EvalHarnessView } from './components/EvalHarnessView';
 import { ProvenanceRail } from './components/ProvenanceRail';
 import { TransportMcpView } from './components/TransportMcpView';
-import { buildResearchBrief } from './engine/briefGuard';
+import { buildResearchBrief, createAsyncEpochGuard } from './engine/briefGuard';
 import { resolveQueryCandidates } from './engine/disambiguator';
 import { getEvalCaseById, runEvalCase } from './engine/evalHarness';
 import { parseResearchQuery } from './engine/solanaAddress';
@@ -65,6 +66,9 @@ export function App() {
   const [replayCaseId, setReplayCaseId] = useState<string | null>(null);
   const [replayCaseTitle, setReplayCaseTitle] = useState<string | null>(null);
 
+  // Monotonic run epoch guard: invalidates stale async live calls if user switches to a newer query or Eval Replay
+  const epochGuardRef = useRef(createAsyncEpochGuard());
+
   const handleSaveSettings = (next: ApiSettings) => {
     setSettings(next);
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -82,6 +86,8 @@ export function App() {
       targetMode: DataMode,
       forceFresh = false
     ) => {
+      const isStale = epochGuardRef.current.nextEpoch();
+
       const trimmed = rawQuery.trim();
       setReplayCaseId(null);
       setReplayCaseTitle(null);
@@ -94,7 +100,9 @@ export function App() {
         window.history.replaceState(null, '', nextUrl.toString());
       }
 
-      const collector = createRunTraceCollector();
+      const collector = createRunTraceCollector((liveSteps) => {
+        if (!isStale()) setRunTrace(liveSteps);
+      });
       const parsed = parseResearchQuery(trimmed);
       collector.add({
         stepId: 'step-parse-intent',
@@ -109,7 +117,6 @@ export function App() {
       setLoading(true);
       setBrief(null);
       setSelectedEvidence(null);
-      setRunTrace([...collector.steps]);
 
       try {
         let candidates: TokenCandidate[] = [];
@@ -117,6 +124,7 @@ export function App() {
           if (targetMode === 'LIVE_API') {
             const term = parsed.tickerTerms[0];
             candidates = await searchSolanaCandidates(term, settings, forceFresh, collector);
+            if (isStale()) return;
           } else {
             candidates = searchSandboxCandidates(trimmed);
             collector.add({
@@ -132,6 +140,8 @@ export function App() {
         }
 
         const res = resolveQueryCandidates(parsed, candidates, explicitLockMints);
+        if (isStale()) return;
+
         collector.add({
           stepId: 'step-disambig-gate',
           toolName: 'gate.disambiguation_check',
@@ -148,19 +158,28 @@ export function App() {
         });
 
         setResolution(res);
-        setRunTrace([...collector.steps]);
 
         if (res.status === 'RESOLVED' && res.lockedMints.length > 0) {
-          const snapshots =
-            targetMode === 'LIVE_API'
-              ? await Promise.all(
-                  res.lockedMints.map((mint) =>
-                    fetchLiveTokenSnapshot(mint, settings, forceFresh, collector)
-                  )
-                )
-              : res.lockedMints
-                  .map((mint) => SANDBOX_SNAPSHOTS[mint])
-                  .filter((snap): snap is NonNullable<typeof snap> => Boolean(snap));
+          let snapshots: Awaited<ReturnType<typeof fetchLiveTokenSnapshot>>[] = [];
+          if (targetMode === 'LIVE_API') {
+            for (let i = 0; i < res.lockedMints.length; i++) {
+              if (i > 0) await new Promise((r) => setTimeout(r, 200));
+              if (isStale()) return;
+              const snap = await fetchLiveTokenSnapshot(
+                res.lockedMints[i],
+                settings,
+                forceFresh,
+                collector
+              );
+              snapshots.push(snap);
+            }
+          } else {
+            snapshots = res.lockedMints
+              .map((mint) => SANDBOX_SNAPSHOTS[mint])
+              .filter((snap): snap is NonNullable<typeof snap> => Boolean(snap));
+          }
+
+          if (isStale()) return;
 
           if (targetMode === 'SANDBOX_FIXTURE' && snapshots.length > 0) {
             collector.add({
@@ -174,16 +193,15 @@ export function App() {
             });
           }
 
-          if (snapshots.length === 0 && targetMode === 'SANDBOX_FIXTURE') {
+          if (snapshots.length < res.lockedMints.length && targetMode === 'SANDBOX_FIXTURE') {
+            const missingMints = res.lockedMints.filter((mint) => !SANDBOX_SNAPSHOTS[mint]);
             setResolution({
               status: 'NOT_FOUND',
               parsedQuery: parsed,
               candidates: [],
               lockedMints: [],
-              reasonMessage:
-                'Mint not present in offline Sandbox Fixtures. Switch to Live CoinGecko API mode to query any Solana Base58 mint.',
+              reasonMessage: `Missing offline Sandbox Fixture snapshot(s) for ${missingMints.join(', ')}. Switch to Live CoinGecko API mode to query arbitrary or dual-mint pairs.`,
             });
-            setRunTrace([...collector.steps]);
             return;
           }
 
@@ -195,6 +213,8 @@ export function App() {
             new Date().toISOString(),
             collector.steps
           );
+          if (isStale()) return;
+
           setBrief(generated);
           setRunTrace(generated.trace);
 
@@ -207,6 +227,7 @@ export function App() {
           }
         }
       } catch (err) {
+        if (isStale()) return;
         const upstreamErr =
           err instanceof UpstreamServiceError
             ? {
@@ -220,15 +241,15 @@ export function App() {
                 message: err instanceof Error ? err.message : 'Unexpected fetch error',
               };
         setResolution(resolveQueryCandidates(parsed, [], [], upstreamErr));
-        setRunTrace([...collector.steps]);
       } finally {
-        setLoading(false);
+        if (!isStale()) setLoading(false);
       }
     },
     [settings]
   );
 
   const executeEvalReplay = useCallback((caseId: string, overrideLockMints?: string[]) => {
+    epochGuardRef.current.invalidate(); // Invalidate any in-flight live request immediately
     const spec = getEvalCaseById(caseId);
     if (!spec) return;
     const effectiveSpec =
@@ -236,6 +257,7 @@ export function App() {
         ? { ...spec, lockedMints: overrideLockMints }
         : spec;
     const output = runEvalCase(effectiveSpec);
+    setLoading(false);
     setActiveTab('workbench');
     setDataMode('EVAL_REPLAY');
     setQueryInput(spec.query);
@@ -439,7 +461,7 @@ export function App() {
                 </div>
               </section>
 
-              {/* Loading Indicator */}
+              {/* Live Progressive Loading Indicator + Real-Time Tool Trace */}
               {loading && (
                 <div className="surface-panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -448,6 +470,7 @@ export function App() {
                       Running CoinGecko Onchain, CoinGecko API v3, and Solana Mainnet RPC tool trace...
                     </span>
                   </div>
+                  <AgentTraceBar steps={runTrace} defaultExpanded={true} />
                 </div>
               )}
 
@@ -480,6 +503,7 @@ export function App() {
                       Endpoint: {resolution.errorDetail.endpoint}
                     </div>
                   )}
+                  <AgentTraceBar steps={runTrace} />
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     <button
                       type="button"

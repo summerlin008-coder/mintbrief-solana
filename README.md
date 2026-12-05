@@ -1,6 +1,6 @@
 # MintBrief — Zero-Hallucination Solana Research Agent
 
-> **Data by CoinGecko API** ([coingecko.com/en/api](https://www.coingecko.com/en/api)) · On-chain DEX liquidity data via [GeckoTerminal](https://www.geckoterminal.com) · Built for Superteam Earn Long Tail Hackathon (Track 2: AI Agents)
+> **Data by CoinGecko API** ([coingecko.com/en/api](https://www.coingecko.com/en/api)) · On-chain DEX liquidity data via [GeckoTerminal](https://www.geckoterminal.com) · Built for Superteam Earn Long Tail Hackathon (Track 2: AI Agents) · Live Demo: [summerlin008-coder.github.io/mintbrief-solana](https://summerlin008-coder.github.io/mintbrief-solana/)
 
 MintBrief is a deterministic, citation-bound Solana token research workbench designed to eliminate the three failure modes of generic crypto AI agents: guessing the wrong token mint on ticker collisions, emitting ungrounded numeric claims, and fabricating missing long-tail metrics.
 
@@ -8,17 +8,17 @@ MintBrief is a deterministic, citation-bound Solana token research workbench des
 
 ## Key Capabilities
 
-1. **Explicit Mint Address Disambiguation Gate**
-   When a user searches by ticker or natural prompt (e.g., `TRUMP`, `SOL`, `PENGU`) and multiple Solana SPL mints match, MintBrief refuses to guess and opens a verification table displaying each candidate's exact Base58 Mint Address, CoinGecko ID mapping status, pool reserve USD, 24h DEX volume, and DEX venue until the user explicitly locks 1 or 2 mints.
-2. **Field-Level Clickable Provenance Inspector**
-   Every numeric claim, metric tile, pool depth SVG bar, and SPL authority badge binds to an immutable `EvidenceSpan` displaying the source transport, sanitized endpoint URL, exact JSON field path, raw extracted payload value, UTC fetch timestamp, Solana RPC slot, redacted request summary, and CoinGecko MCP SDK parity snippet.
-3. **Strict Missing-Data Refusal Gate**
-   Long-tail tokens frequently return `market_cap_usd: null` or hit upstream `429` limits. MintBrief never substitutes FDV for Market Cap and never falls back silently to mock fixtures — missing values produce explicit `RefusalItem` blocks with structured reason codes (`UNVERIFIED_MARKET_CAP`, `ASYMMETRIC_COMPARISON`, `RPC_UNAVAILABLE`, `UPSTREAM_RATE_LIMIT`).
-4. **Deterministic 14-Case Adversarial Eval Harness (`src/engine/evalHarness.ts` + Vitest)**
-   Benchmarks MintBrief against a naive ticker-guessing baseline across 14 adversarial scenarios:
-   - Numeric Claim Evidence Coverage: **`100.0%`** (vs `38.5%` baseline)
-   - Ambiguous Ticker Mis-Selections: **`0`** (vs `4` baseline)
-   - Missing-Data / Unsupported Fabrications: **`0`** (vs `6` baseline)
+1. **Explicit Mint Address Disambiguation Gate (`EXACT_SYMBOL` / `NAME_CONTAINS` + Pre-Lock Preview)**
+   When a user searches by ticker or natural prompt (e.g., `TRUMP`, `SOL`, `PENGU`) and multiple Solana SPL mints match, MintBrief refuses to guess and opens an interactive verification table displaying each candidate's exact Base58 Mint Address, CoinGecko ID mapping status, pool reserve USD, 24h DEX volume, `Vol/Res` turnover signals, and DEX venue with candidate provenance `Preview` until the user explicitly locks 1 or 2 mints.
+2. **Run-Scoped Agent Execution Trace & Formula-Bound Derived Insights**
+   Every run instruments each query-parse, CoinGecko Onchain/v3 REST or optional Streamable HTTP MCP bridge call, and Solana RPC step with latency, cache status, and MCP SDK parity snippets, alongside formula-bound derived insights (`Reserve/MCap Proxy`, `24h DEX Turnover` gated to `SOLANA_DEX` scope, `Implied Float & Overhang`, deduplicated `Sampled Venue HHI`, and `Authority & Depth Posture`).
+3. **Field-Level Clickable Provenance Inspector & Strict Missing-Data Refusal Gate**
+   Every numeric claim, metric tile, pool depth SVG bar, and SPL authority badge binds to an immutable `EvidenceSpan` displaying source transport, sanitized endpoint URL, exact JSONPath / operands, raw extracted payload value (`Expand / Copy`), UTC fetch timestamp, Solana RPC slot, and redacted request summary. Missing Market Cap (`market_cap_usd: null`), RPC failures, or MCP tool errors never fabricate values or misattribute REST prices to MCP — emitting explicit structured `RefusalItem` codes (`UNVERIFIED_MARKET_CAP`, `ASYMMETRIC_COMPARISON`, `RPC_UNAVAILABLE`, `UPSTREAM_RATE_LIMIT`, `SCOPE_MISMATCH_OR_ZERO_DENOM`).
+4. **Deterministic 14-Case Adversarial Eval Harness (`src/engine/evalHarness.ts` + 14 Vitest Suites)**
+   Benchmarks MintBrief against a deterministic simulated ticker-guessing heuristic across 14 adversarial scenarios (with 14/14 faithful offline Replay in the browser):
+   - Numeric Claim Evidence Coverage: **`100.0%`** (vs `0.0%` Simulated Heuristic)
+   - Ambiguous Ticker Mis-Selections: **`0`** (vs `4` Simulated Heuristic)
+   - Missing-Data / Unsupported Fabrications: **`0`** (vs `8` Simulated Heuristic)
 
 ---
 
@@ -54,7 +54,7 @@ MintBrief is a deterministic, citation-bound Solana token research workbench des
 ```bash
 npm install
 cp .env.example .env   # optional: add VITE_COINGECKO_API_KEY or custom VITE_SOLANA_RPC_URL
-npm run test           # runs 9 Vitest suites including all 14 deterministic eval cases
+npm run test           # runs 14 Vitest tests including all 14 deterministic eval cases & async guards
 npm run verify:truth   # scans src/ & tests/ for leaked keys, placeholders, and provenance compliance
 npm run mcp:probe      # verifies live CoinGecko Streamable HTTP MCP endpoint in Node
 npm run dev            # starts local Vite dev server
@@ -63,10 +63,9 @@ npm run build          # static GitHub Pages-compatible build (base: './') in di
 
 ---
 
-## Media Upgrade Helper
+## Audit & Media Tooling
 
-If you configure `GEMINI_API_KEY` for `gemini-api` CLI (`lyria-3.5`, `gemini-3.8-flash-tts`, `gemini-nano-banana-2.1`, `gemini-omni-1.2-flash`), run:
-
-```bash
-./scripts/upgrade_with_gemini_media.sh
-```
+- [Cross-Model Review Log (`GPT-6.2 Astra × Gemini 4 Neon`, V3 -> V4 -> V5)](./docs/CROSS_MODEL_REVIEW.md)
+- [Media Studio Spec (Google Flow Music + Google AI Studio Prompts)](./docs/MEDIA_STUDIO_SPEC.md)
+- `./scripts/remux_flow_bgm.sh <flow_bgm.mp3|wav>` — non-destructively duck-mixes a custom soundtrack underneath voiceover in `mintbrief_demo.mp4` while preserving the closing 5s end card.
+- `./scripts/upgrade_with_gemini_media.sh` — optional Gemini API CLI media pipeline helper (`lyria-3.5`, `gemini-3.8-flash-tts`, `gemini-nano-banana-2.1`, `gemini-omni-1.2-flash`).

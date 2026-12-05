@@ -37,7 +37,9 @@ export interface EvidenceSpan {
   mcpEquivalentSnippet: string;
   sourceToolCallId?: string;
   mcpExecutionNote?: string;
+  pinnedOriginNote?: string;
   formulaExpression?: string;
+  guardrailNote?: string;
   inputEvidenceIds?: string[];
 }
 
@@ -83,10 +85,14 @@ export interface TokenCandidate {
   mintAuthorityStatus: AuthorityStatus;
   freezeAuthorityStatus: AuthorityStatus;
   matchReason: string;
-  matchType?: 'EXACT_SYMBOL' | 'FUZZY_MATCH';
+  matchType?: 'EXACT_SYMBOL' | 'NAME_CONTAINS' | 'FUZZY_MATCH';
   rawPoolIndex?: number;
+  searchTransport?: SourceTransport;
+  searchCallId?: string;
   searchEndpoint?: string;
   searchFetchedAtIso?: string;
+  pinnedOriginNote?: string;
+  searchFallbackNote?: string;
 }
 
 export interface PoolLiquidityEntry {
@@ -114,6 +120,8 @@ export interface FieldObservation<T> {
   mcpEquivalentSnippet: string;
   errorNote?: string;
   sourceToolCallId?: string;
+  mcpExecutionNote?: string;
+  pinnedOriginNote?: string;
   scopeNote?: 'SOLANA_DEX' | 'GLOBAL_AGGREGATE' | 'SOLANA_ONCHAIN';
 }
 
@@ -198,6 +206,8 @@ export interface ResearchBrief {
     totalNumericClaims: number;
     boundNumericClaims: number;
     evidenceCoveragePct: number;
+    totalDerivedInsights: number;
+    boundDerivedInsights: number;
     totalRefusals: number;
   };
   proofDigest: string;

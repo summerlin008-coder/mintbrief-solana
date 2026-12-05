@@ -394,7 +394,18 @@ button {
   padding: 8px 11px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+
+.trace-list.bounded {
+  max-height: 185px;
+  overflow-y: auto;
+}
+
+.transport-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .trace-row {
@@ -863,7 +874,7 @@ button {
 .clamp-1-line {
   font-size: 11px;
   color: var(--text-secondary);
-  max-width: 130px;
+  max-width: 105px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -871,7 +882,7 @@ button {
 
 .slug-truncate {
   display: inline-block;
-  max-width: 120px;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -880,7 +891,7 @@ button {
 
 .disambig-table th,
 .disambig-table td {
-  padding: 8px 8px;
+  padding: 7px 6px;
 }
 
 .mint-full-addr {
@@ -964,6 +975,10 @@ button {
   }
 
   .metrics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .transport-config-grid {
     grid-template-columns: 1fr;
   }
 

@@ -32,8 +32,8 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
             </div>
             <p className="gate-sub">
               Fixed 14-case Solana adversarial benchmark running identically in Vitest CI and browser
-              runtime. Contrasts MintBrief Guarded Engine against an empirically executed naive
-              ticker-guessing baseline. Click Replay on any row to execute that exact spec in the Workbench.
+              runtime. Contrasts MintBrief Guarded Engine against a deterministic simulated heuristic
+              baseline. Click Replay on any row to execute that exact spec in the Workbench.
             </p>
           </div>
           <span className="tag mint mono">
@@ -48,7 +48,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
               {report.numericClaimCoveragePct.toFixed(1)}%
             </span>
             <span className="metric-foot">
-              <span className="negative">Naive Baseline: {report.baselineCoveragePct.toFixed(1)}%</span>
+              <span className="negative">Simulated Heuristic: {report.baselineCoveragePct.toFixed(1)}%</span>
             </span>
           </div>
 
@@ -58,7 +58,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
               {report.ambiguousGuessCount}
             </span>
             <span className="metric-foot">
-              <span className="negative">Naive Baseline: {report.baselineAmbiguousGuesses}</span>
+              <span className="negative">Simulated Heuristic: {report.baselineAmbiguousGuesses}</span>
             </span>
           </div>
 
@@ -68,7 +68,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
               {report.unsupportedClaimCount}
             </span>
             <span className="metric-foot">
-              <span className="negative">Naive Baseline: {report.baselineUnsupportedClaims}</span>
+              <span className="negative">Simulated Heuristic: {report.baselineUnsupportedClaims}</span>
             </span>
           </div>
 
@@ -121,7 +121,7 @@ export function EvalHarnessView({ onReplayCase }: EvalHarnessViewProps) {
                 <th>Resolution</th>
                 <th>Coverage</th>
                 <th>Refusals</th>
-                <th>Naive Baseline Failure</th>
+                <th>Simulated Heuristic Failure</th>
                 <th>MintBrief Guarded Behavior</th>
                 <th>Replay</th>
               </tr>

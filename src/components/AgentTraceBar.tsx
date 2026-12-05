@@ -11,7 +11,7 @@ export function AgentTraceBar({ steps, defaultExpanded = false }: AgentTraceBarP
   const [expanded, setExpanded] = useState(defaultExpanded);
   if (steps.length === 0) return null;
 
-  const totalMs = steps.reduce((sum, s) => sum + (s.durationMs || 0), 0);
+  const cumulativeMs = steps.reduce((sum, s) => sum + (s.durationMs || 0), 0);
   const hasError = steps.some((s) => s.status === 'ERROR');
   const hasGated = steps.some((s) => s.status === 'GATED' || s.status === 'REFUSED');
 
@@ -30,7 +30,7 @@ export function AgentTraceBar({ steps, defaultExpanded = false }: AgentTraceBarP
             Agent Execution Trace
           </span>
           <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {steps.length} steps · {totalMs} ms
+            {steps.length} steps · cumulative {cumulativeMs} ms
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -44,7 +44,7 @@ export function AgentTraceBar({ steps, defaultExpanded = false }: AgentTraceBarP
       </button>
 
       {expanded && (
-        <div className="trace-list">
+        <div className="trace-list bounded">
           {steps.map((step) => (
             <div key={step.stepId} className="trace-row">
               <div className="trace-row-top">
@@ -76,9 +76,8 @@ export function AgentTraceBar({ steps, defaultExpanded = false }: AgentTraceBarP
                   </span>
                 </div>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{step.summary}</div>
-              <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {step.mcpEquivalent}
+              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                {step.summary} · <span className="mono" style={{ color: 'var(--text-muted)' }}>{step.mcpEquivalent}</span>
               </div>
             </div>
           ))}

@@ -1,6 +1,7 @@
 import { computeDeterministicProofDigest, shortAddress } from './solanaAddress';
 import type {
   AgentTraceStep,
+  AuthorityStatus,
   BriefClaim,
   ComparisonRow,
   DataMode,
@@ -52,6 +53,30 @@ export function formatTokenSupply(value: number): string {
   return value.toLocaleString('en-US', { maximumFractionDigits: 2 });
 }
 
+/**
+ * Unified authority state formatter shared across token cards, comparison badges,
+ * and derived posture diagnostics. Never conflates unknown RPC state with revoked.
+ */
+export function getAuthorityStates(snap: NormalizedTokenSnapshot): {
+  mint: AuthorityStatus;
+  freeze: AuthorityStatus;
+} {
+  const present = snap.authorityFieldsPresent !== false;
+  const mint: AuthorityStatus =
+    !present || snap.mintAuthority.errorNote
+      ? 'UNKNOWN'
+      : snap.mintAuthority.value === null
+        ? 'REVOKED'
+        : 'ACTIVE';
+  const freeze: AuthorityStatus =
+    !present || snap.freezeAuthority.errorNote
+      ? 'UNKNOWN'
+      : snap.freezeAuthority.value === null
+        ? 'REVOKED'
+        : 'ACTIVE';
+  return { mint, freeze };
+}
+
 function registerEvidence(
   evidenceMap: Record<string, EvidenceSpan>,
   claimId: string,
@@ -74,6 +99,8 @@ function registerEvidence(
     requestSummary: obs.requestSummary,
     mcpEquivalentSnippet: obs.mcpEquivalentSnippet,
     sourceToolCallId: obs.sourceToolCallId,
+    mcpExecutionNote: obs.mcpExecutionNote,
+    pinnedOriginNote: obs.pinnedOriginNote,
   };
   evidenceMap[claimId] = span;
   return span;
@@ -88,7 +115,9 @@ function pushMissingRefusal(
   nowIso: string
 ) {
   const isRateLimited = obs.errorNote?.includes('429');
-  const isRpcError = obs.sourceTransport === 'SOLANA_MAINNET_RPC' && Boolean(obs.errorNote);
+  const isRpcError =
+    (obs.sourceTransport === 'SOLANA_MAINNET_RPC' || obs.scopeNote === 'SOLANA_ONCHAIN') &&
+    Boolean(obs.errorNote);
   const reasonCode =
     claimKey === 'marketCapUsd'
       ? 'UNVERIFIED_MARKET_CAP'
@@ -182,31 +211,30 @@ function buildMetricComparison(
     };
   }
 
-  // Do not compute cross-scope multiple if one side is global CEX+DEX aggregate volume and the other is Solana DEX volume
-  if (
-    metricKey === 'volume24hUsd' &&
-    obsA.scopeNote &&
-    obsB.scopeNote &&
-    obsA.scopeNote !== obsB.scopeNote
-  ) {
-    const refusal: RefusalItem = {
-      refusalId: `refusal-cmp-${metricKey}-scope`,
-      claimKey: metricKey,
-      claimLabel: `${metricLabel} Scope Mismatch`,
-      reasonCode: 'SCOPE_MISMATCH_OR_ZERO_DENOM',
-      message: `Cannot directly rank 24h volume between ${snapA.symbol} (${obsA.scopeNote}) and ${snapB.symbol} (${obsB.scopeNote}): incompatible volume scopes.`,
-      fetchedAtIso: nowIso,
-    };
-    return {
-      metricKey,
-      metricLabel,
-      mintAValue: valA,
-      mintBValue: valB,
-      evidenceIdA: idA,
-      evidenceIdB: idB,
-      refusal,
-      deltaSummary: 'Refused (scope mismatch)',
-    };
+  // Enforce BOTH scopes are explicitly SOLANA_DEX before ranking 24h DEX Volume
+  if (metricKey === 'volume24hUsd') {
+    const scopeA = obsA.scopeNote;
+    const scopeB = obsB.scopeNote;
+    if (scopeA !== 'SOLANA_DEX' || scopeB !== 'SOLANA_DEX') {
+      const refusal: RefusalItem = {
+        refusalId: `refusal-cmp-${metricKey}-scope`,
+        claimKey: metricKey,
+        claimLabel: `${metricLabel} Scope Check`,
+        reasonCode: 'SCOPE_MISMATCH_OR_ZERO_DENOM',
+        message: `Refused 24h DEX Volume ranking between ${snapA.symbol} (${scopeA ?? 'UNKNOWN'}) and ${snapB.symbol} (${scopeB ?? 'UNKNOWN'}): requires both inputs from SOLANA_DEX scope.`,
+        fetchedAtIso: nowIso,
+      };
+      return {
+        metricKey,
+        metricLabel,
+        mintAValue: valA,
+        mintBValue: valB,
+        evidenceIdA: idA,
+        evidenceIdB: idB,
+        refusal,
+        deltaSummary: 'Refused (non-DEX scope)',
+      };
+    }
   }
 
   let deltaSummary = 'Equal';
@@ -242,12 +270,16 @@ function registerDerivedInsightEvidence(
   inputEvidenceIds: string[],
   fetchedAtIso: string,
   rawSummary: string,
+  guardrailNote: string,
+  customOperandPaths?: string,
   solanaSlot?: number
 ): string {
-  const operandPaths = inputEvidenceIds
-    .map((id) => evidenceMap[id]?.jsonPath)
-    .filter(Boolean)
-    .join(' | ');
+  const operandPaths =
+    customOperandPaths ||
+    inputEvidenceIds
+      .map((id) => evidenceMap[id]?.jsonPath)
+      .filter(Boolean)
+      .join(' | ');
   evidenceMap[insightId] = {
     claimId: insightId,
     claimLabel: label,
@@ -260,8 +292,9 @@ function registerDerivedInsightEvidence(
     fetchedAtIso,
     solanaSlot,
     requestSummary: `DERIVED FORMULA: ${formulaExpression}`,
-    mcpEquivalentSnippet: `// Derived deterministically from bound CoinGecko/Solana inputs: ${formulaExpression}`,
+    mcpEquivalentSnippet: guardrailNote,
     formulaExpression,
+    guardrailNote,
     inputEvidenceIds,
   };
   return insightId;
@@ -270,7 +303,7 @@ function registerDerivedInsightEvidence(
 /**
  * Computes deterministic, formula-bound analytical insights from normalized snapshots.
  * Every numeric ratio strictly validates input availability, non-positive denominators,
- * and compatible measurement scopes; missing inputs emit explicit REFUSED diagnostics.
+ * and explicit compatible scopes; HHI binds every contributing pool's original index & raw reserve.
  */
 export function deriveInsights(
   snapshots: NormalizedTokenSnapshot[],
@@ -296,6 +329,7 @@ export function deriveInsights(
     {
       const id = `insight-${snap.mintAddress}-RESERVE_TO_MCAP_RATIO`;
       const formula = '100 * reserveUsd / marketCapUsd';
+      const guardrail = 'Liquidity-to-MCap proxy only; not an executable slippage or depth quote.';
       if (
         reserve !== null &&
         mcap !== null &&
@@ -320,7 +354,8 @@ export function deriveInsights(
           formatted,
           inputs,
           nowIso,
-          `reserveUsd=${reserve}; marketCapUsd=${mcap}`
+          `reserveUsd=${reserve}; marketCapUsd=${mcap}`,
+          guardrail
         );
         insights.push({
           insightId: id,
@@ -332,7 +367,7 @@ export function deriveInsights(
           formattedValue: formatted,
           status,
           verdictText,
-          guardrailNote: 'Liquidity-to-MCap proxy only; not an executable slippage or depth quote.',
+          guardrailNote: guardrail,
           evidenceId: id,
           inputEvidenceIds: inputs,
         });
@@ -353,13 +388,18 @@ export function deriveInsights(
       }
     }
 
-    // 2. 24h DEX Turnover (same-scope DEX volume / reserve)
+    // 2. 24h DEX Turnover (requires explicit compatible SOLANA_DEX scopes on BOTH inputs)
     {
       const id = `insight-${snap.mintAddress}-DEX_TURNOVER_24H`;
       const formula = 'solanaDexVolume24hUsd / reserveUsd';
-      const volScopeOk = snap.volume24hUsd.scopeNote !== 'GLOBAL_AGGREGATE';
+      const guardrail =
+        'High turnover warrants deeper inspection; velocity alone does not prove wash trading.';
+      const volScopeOk = snap.volume24hUsd.scopeNote === 'SOLANA_DEX';
+      const resScopeOk = snap.reserveUsd.scopeNote === 'SOLANA_DEX';
+
       if (
         volScopeOk &&
+        resScopeOk &&
         vol !== null &&
         reserve !== null &&
         Number.isFinite(vol) &&
@@ -385,7 +425,8 @@ export function deriveInsights(
           formatted,
           inputs,
           nowIso,
-          `volume24hUsd=${vol}; reserveUsd=${reserve}; scope=${snap.volume24hUsd.scopeNote || 'SOLANA_DEX'}`
+          `volume24hUsd=${vol}; reserveUsd=${reserve}; scopes=SOLANA_DEX`,
+          guardrail
         );
         insights.push({
           insightId: id,
@@ -397,13 +438,13 @@ export function deriveInsights(
           formattedValue: formatted,
           status,
           verdictText,
-          guardrailNote: 'High turnover warrants deeper inspection; velocity alone does not prove wash trading.',
+          guardrailNote: guardrail,
           evidenceId: id,
           inputEvidenceIds: inputs,
         });
       } else {
-        const reason = !volScopeOk
-          ? '24h volume came from global CoinGecko aggregate (cross-scope with Solana DEX reserve).'
+        const reason = !volScopeOk || !resScopeOk
+          ? `Volume/reserve scope mismatch (${snap.volume24hUsd.scopeNote ?? 'UNKNOWN'} vs ${snap.reserveUsd.scopeNote ?? 'UNKNOWN'}).`
           : reserve === 0
             ? 'Zero pool reserve denominator ($0.00).'
             : 'Missing same-scope Solana DEX volume or pool reserve.';
@@ -417,16 +458,19 @@ export function deriveInsights(
           formattedValue: 'Refused',
           status: 'REFUSED',
           verdictText: `Refused 24h DEX turnover for ${snap.symbol}: ${reason}`,
-          guardrailNote: 'MintBrief blocks cross-scope ratios and division by zero.',
+          guardrailNote: 'MintBrief blocks cross-scope or unverified-scope ratios and division by zero.',
           inputEvidenceIds: [volId, resId].filter((eid) => Boolean(evidenceMap[eid])),
         });
       }
     }
 
-    // 3. FDV Overhang & Implied Float %
+    // 3. Implied Float %, FDV/MCap Multiple & FDV Overhang % (never silently clamps >100%)
     {
       const id = `insight-${snap.mintAddress}-FDV_OVERHANG_AND_FLOAT`;
-      const formula = 'impliedFloatPct = 100 * marketCapUsd / fdvUsd; overhang = (fdvUsd / marketCapUsd - 1) * 100';
+      const formula =
+        'impliedFloatPct = 100 * marketCapUsd / fdvUsd; overhangPct = (fdvUsd / marketCapUsd - 1) * 100';
+      const guardrail =
+        'Implied under a common spot price basis; does not prove token unlock schedules.';
       if (
         mcap !== null &&
         fdv !== null &&
@@ -435,15 +479,22 @@ export function deriveInsights(
         mcap > 0 &&
         fdv > 0
       ) {
-        const floatPct = Math.min(100, (mcap / fdv) * 100);
+        const floatPct = (mcap / fdv) * 100;
         const fdvMult = fdv / mcap;
-        const formatted = `${floatPct.toFixed(1)}% float (${fdvMult.toFixed(2)}x FDV)`;
+        const overhangPct = (fdvMult - 1) * 100;
+        const inconsistent = floatPct > 100.5;
+        const overhangRounded0 = Math.abs(overhangPct) < 0.5 ? '0%' : `${overhangPct > 0 ? '+' : ''}${overhangPct.toFixed(0)}%`;
+        const overhangRounded1 = Math.abs(overhangPct) < 0.05 ? '0.0%' : `${overhangPct > 0 ? '+' : ''}${overhangPct.toFixed(1)}%`;
+        const formatted = inconsistent
+          ? `${floatPct.toFixed(1)}% (>100% basis anomaly)`
+          : `${floatPct.toFixed(1)}% float · ${overhangRounded0} overhang`;
         const inputs = [mcapId, fdvId].filter((eid) => Boolean(evidenceMap[eid]));
-        const status = floatPct < 45 ? 'CAUTION' : 'VERIFIED';
-        const verdictText =
-          floatPct < 45
-            ? `${snap.symbol} trades at ${floatPct.toFixed(1)}% implied circulating float (${fdvMult.toFixed(2)}x FDV/MCap overhang: ${formatCompactUsd(fdv)} FDV vs ${formatCompactUsd(mcap)} MCap).`
-            : `${snap.symbol} shows ${floatPct.toFixed(1)}% implied circulating float relative to FDV (${formatCompactUsd(fdv)}).`;
+        const status = inconsistent || floatPct < 45 ? 'CAUTION' : 'VERIFIED';
+        const verdictText = inconsistent
+          ? `Valuation basis anomaly for ${snap.symbol}: reported circulating cap (${formatCompactUsd(mcap)}) exceeds FDV (${formatCompactUsd(fdv)}).`
+          : floatPct < 45
+            ? `${snap.symbol} trades at ${floatPct.toFixed(1)}% implied float (${fdvMult.toFixed(2)}x FDV/MCap multiple; ${overhangRounded1} overhang).`
+            : `${snap.symbol} shows ${floatPct.toFixed(1)}% implied circulating float (${fdvMult.toFixed(2)}x FDV/MCap; ${overhangRounded1} overhang).`;
         registerDerivedInsightEvidence(
           evidenceMap,
           id,
@@ -453,19 +504,20 @@ export function deriveInsights(
           formatted,
           inputs,
           nowIso,
-          `marketCapUsd=${mcap}; fdvUsd=${fdv}`
+          `marketCapUsd=${mcap}; fdvUsd=${fdv}; fdvMult=${fdvMult.toFixed(4)}; overhangPct=${overhangPct.toFixed(2)}`,
+          guardrail
         );
         insights.push({
           insightId: id,
           mintAddress: snap.mintAddress,
           symbol: snap.symbol,
-          title: 'Implied Float / FDV',
+          title: 'Implied Float & Overhang',
           formulaId: 'FDV_OVERHANG_AND_FLOAT',
           formulaExpression: formula,
           formattedValue: formatted,
           status,
           verdictText,
-          guardrailNote: 'Implied under a common spot price basis; does not prove token unlock schedules.',
+          guardrailNote: guardrail,
           evidenceId: id,
           inputEvidenceIds: inputs,
         });
@@ -474,7 +526,7 @@ export function deriveInsights(
           insightId: id,
           mintAddress: snap.mintAddress,
           symbol: snap.symbol,
-          title: 'Implied Float / FDV',
+          title: 'Implied Float & Overhang',
           formulaId: 'FDV_OVERHANG_AND_FLOAT',
           formulaExpression: formula,
           formattedValue: 'Refused',
@@ -486,12 +538,19 @@ export function deriveInsights(
       }
     }
 
-    // 4. Sampled Top-Pool Venue HHI
+    // 4. Sampled Top-Pool Venue HHI (binds exact contributing pools & original included[rawPoolIndex]!)
     {
       const id = `insight-${snap.mintAddress}-SAMPLED_VENUE_HHI`;
       const formula = '10000 * sum((venueReserveUsd / sampledTotalReserveUsd)^2)';
+      const guardrail = 'Computed strictly over returned top pools; not market-wide Solana DEX share.';
       const seenPool = new Set<string>();
       const venueTotals = new Map<string, number>();
+      const poolContributions: Array<{
+        poolAddress: string;
+        dexName: string;
+        reserveUsd: number;
+        rawPoolIndex: number;
+      }> = [];
       let sampledTotal = 0;
 
       for (const p of snap.topPools) {
@@ -500,6 +559,12 @@ export function deriveInsights(
         if (p.reserveUsd !== null && Number.isFinite(p.reserveUsd) && p.reserveUsd > 0) {
           venueTotals.set(p.dexName, (venueTotals.get(p.dexName) || 0) + p.reserveUsd);
           sampledTotal += p.reserveUsd;
+          poolContributions.push({
+            poolAddress: p.poolAddress,
+            dexName: p.dexName,
+            reserveUsd: p.reserveUsd,
+            rawPoolIndex: p.rawPoolIndex,
+          });
         }
       }
 
@@ -516,10 +581,43 @@ export function deriveInsights(
           }
         }
         const hhiRounded = Math.round(hhi);
-        const formatted = `HHI ${hhiRounded.toLocaleString('en-US')} (${(topShare * 100).toFixed(0)}% ${topDex})`;
-        const inputs = [resId].filter((eid) => Boolean(evidenceMap[eid]));
+        const returnedCount = new Set(snap.topPools.map((p) => p.poolAddress)).size;
+        const formatted = `HHI ${hhiRounded.toLocaleString('en-US')} (${poolContributions.length}/${returnedCount} pools)`;
         const status = hhiRounded >= 6000 ? 'CAUTION' : 'VERIFIED';
-        const verdictText = `Across ${seenPool.size} sampled top Solana pools (${formatCompactUsd(sampledTotal)}), ${topDex} holds ${(topShare * 100).toFixed(1)}% of sampled depth (venue HHI ${hhiRounded}/10,000).`;
+        const verdictText = `Across ${poolContributions.length}/${returnedCount} positive-reserve pools (${formatCompactUsd(sampledTotal)}), ${topDex} holds ${(topShare * 100).toFixed(1)}% of sampled depth (venue HHI ${hhiRounded}/10,000).`;
+
+        const poolOperandPaths = poolContributions
+          .map((pc) => `included[${pc.rawPoolIndex}](${shortAddress(pc.poolAddress, 4, 4)}:${pc.dexName})`)
+          .join(' + ');
+        const rawPoolBreakdown = JSON.stringify({
+          contributingPools: poolContributions.length,
+          returnedPools: returnedCount,
+          sampledTotalUsd: sampledTotal,
+          pools: poolContributions,
+        });
+
+        // Register each pool's evidence span if not yet present so inputEvidenceIds links back cleanly
+        const inputs = poolContributions.map((pc) => {
+          const poolClaimId = `pool-${pc.poolAddress}`;
+          if (!evidenceMap[poolClaimId]) {
+            const pObj = snap.topPools.find((x) => x.poolAddress === pc.poolAddress);
+            evidenceMap[poolClaimId] = {
+              claimId: poolClaimId,
+              claimLabel: `${pObj?.pairName || pc.poolAddress} (${pc.dexName}) Reserve`,
+              mintAddress: snap.mintAddress,
+              sourceTransport: snap.reserveUsd.sourceTransport,
+              endpoint: pObj?.endpoint || snap.reserveUsd.endpoint,
+              jsonPath: `included[${pc.rawPoolIndex}].attributes.reserve_in_usd`,
+              rawValue: pc.reserveUsd,
+              formattedValue: formatCompactUsd(pc.reserveUsd),
+              fetchedAtIso: pObj?.fetchedAtIso || nowIso,
+              requestSummary: snap.reserveUsd.requestSummary,
+              mcpEquivalentSnippet: `await client.onchain.networks.pools.getAddress({ network: "solana", address: "${pc.poolAddress}" })`,
+            };
+          }
+          return poolClaimId;
+        });
+
         registerDerivedInsightEvidence(
           evidenceMap,
           id,
@@ -529,7 +627,9 @@ export function deriveInsights(
           formatted,
           inputs,
           nowIso,
-          `sampledPools=${seenPool.size}; sampledTotal=${sampledTotal.toFixed(2)}; venues=${Array.from(venueTotals.entries()).map(([k, v]) => `${k}:${v.toFixed(0)}`).join(',')}`
+          rawPoolBreakdown,
+          guardrail,
+          poolOperandPaths
         );
         insights.push({
           insightId: id,
@@ -541,7 +641,7 @@ export function deriveInsights(
           formattedValue: formatted,
           status,
           verdictText,
-          guardrailNote: 'Computed strictly over returned top pools; not market-wide Solana DEX share.',
+          guardrailNote: guardrail,
           evidenceId: id,
           inputEvidenceIds: inputs,
         });
@@ -562,31 +662,42 @@ export function deriveInsights(
       }
     }
 
-    // 5. Execution & Authority Posture (independent factual flags — never a fake safety score)
+    // 5. Execution & Authority Posture (unified state mapper — never collapses into fake score)
     {
       const id = `insight-${snap.mintAddress}-AUTHORITY_AND_DEPTH_POSTURE`;
       const formula = 'flags(mintAuthority, freezeAuthority, reserveUsd)';
-      const authUnknown =
-        Boolean(snap.mintAuthority.errorNote) ||
-        Boolean(snap.freezeAuthority.errorNote) ||
-        snap.authorityFieldsPresent === false;
-      const mintActive = !authUnknown && snap.mintAuthority.value !== null;
-      const freezeActive = !authUnknown && snap.freezeAuthority.value !== null;
+      const guardrail =
+        'Independent factual flags only — MintBrief never collapses risk into a composite safe score.';
+      const auth = getAuthorityStates(snap);
       const zeroDepth = reserve !== null && reserve === 0;
       const thinDepth = reserve !== null && reserve > 0 && reserve < 50_000;
 
       const flags: string[] = [];
-      if (authUnknown) flags.push('Authority Unknown (RPC unverified)');
-      else {
-        flags.push(mintActive ? 'Mint Auth ACTIVE' : 'Mint Revoked');
-        flags.push(freezeActive ? 'Freeze Auth ACTIVE' : 'Freeze Revoked');
-      }
+      flags.push(
+        auth.mint === 'UNKNOWN'
+          ? 'Mint Auth Unknown'
+          : auth.mint === 'ACTIVE'
+            ? 'Mint Auth ACTIVE'
+            : 'Mint Revoked'
+      );
+      flags.push(
+        auth.freeze === 'UNKNOWN'
+          ? 'Freeze Auth Unknown'
+          : auth.freeze === 'ACTIVE'
+            ? 'Freeze Auth ACTIVE'
+            : 'Freeze Revoked'
+      );
       if (zeroDepth) flags.push('No Observed Depth ($0)');
       else if (thinDepth) flags.push(`Thin Depth (${formatCompactUsd(reserve!)})`);
       else if (reserve !== null) flags.push(`Depth ${formatCompactUsd(reserve)}`);
       else flags.push('Depth Unknown');
 
-      const hasCaution = authUnknown || mintActive || freezeActive || zeroDepth || thinDepth || reserve === null;
+      const hasCaution =
+        auth.mint !== 'REVOKED' ||
+        auth.freeze !== 'REVOKED' ||
+        zeroDepth ||
+        thinDepth ||
+        reserve === null;
       const formatted = flags.join(' · ');
       const inputs = [mintAuthId, freezeAuthId, resId].filter((eid) => Boolean(evidenceMap[eid]));
       registerDerivedInsightEvidence(
@@ -598,7 +709,9 @@ export function deriveInsights(
         formatted,
         inputs,
         nowIso,
-        `mintAuth=${snap.mintAuthority.value}; freezeAuth=${snap.freezeAuthority.value}; authPresent=${snap.authorityFieldsPresent !== false}; reserveUsd=${reserve}`,
+        `mint=${auth.mint}; freeze=${auth.freeze}; reserveUsd=${reserve}`,
+        guardrail,
+        undefined,
         snap.mintAuthority.solanaSlot
       );
       insights.push({
@@ -611,57 +724,70 @@ export function deriveInsights(
         formattedValue: formatted,
         status: hasCaution ? 'CAUTION' : 'VERIFIED',
         verdictText: hasCaution
-          ? `${snap.symbol} carries verifiable risk flags: ${formatted}. Inspect RPC & pool inputs before execution.`
+          ? `${snap.symbol} factual execution posture: ${formatted}. Inspect RPC & pool inputs before sizing.`
           : `${snap.symbol} shows revoked mint/freeze authorities at Solana slot #${snap.mintAuthority.solanaSlot ?? 'verified'} with ${formatCompactUsd(reserve!)} tracked pool depth.`,
-        guardrailNote: 'Independent factual flags only — MintBrief never collapses risk into a composite safe score.',
+        guardrailNote: guardrail,
         evidenceId: id,
         inputEvidenceIds: inputs,
       });
     }
   }
 
-  // Pairwise lead verdict when comparing 2 mints
+  // Pairwise lead verdict when comparing 2 mints (handles exact tie cleanly!)
   if (snapshots.length === 2) {
     const [a, b] = snapshots;
     const resA = a.reserveUsd.value;
     const resB = b.reserveUsd.value;
     const id = `insight-pair-${a.mintAddress}-${b.mintAddress}-PAIRWISE_DEPTH_VERDICT`;
     const formula = 'compare(reserveUsd, marketCapUsd, mintAuthority, freezeAuthority)';
+    const guardrail =
+      'Strict pairwise comparison binds every numeric ratio to verified MintBrief evidence spans.';
     const resIdA = `claim-${a.mintAddress}-reserveUsd`;
     const resIdB = `claim-${b.mintAddress}-reserveUsd`;
     const inputs = [resIdA, resIdB].filter((eid) => Boolean(evidenceMap[eid]));
 
     if (resA !== null && resB !== null && resA > 0 && resB > 0) {
-      const deeper = resA >= resB ? a : b;
-      const shallower = resA >= resB ? b : a;
-      const ratio = Math.max(resA, resB) / Math.min(resA, resB);
-      const formatted = `${deeper.symbol} ${ratio.toFixed(2)}x deeper pool reserve`;
       const mcapGapNote =
         a.marketCapUsd.value === null || b.marketCapUsd.value === null
           ? ' Market cap comparison refused because one side lacks verified circulating cap.'
           : '';
+      let formatted: string;
+      let verdictText: string;
+      let targetMint = a.mintAddress;
+      if (resA === resB) {
+        formatted = 'Equal tracked pool reserve';
+        verdictText = `${a.symbol} and ${b.symbol} hold equal tracked Solana DEX reserve (${formatCompactUsd(resA)}).${mcapGapNote}`;
+      } else {
+        const deeper = resA > resB ? a : b;
+        const shallower = resA > resB ? b : a;
+        const ratio = Math.max(resA, resB) / Math.min(resA, resB);
+        targetMint = deeper.mintAddress;
+        formatted = `${deeper.symbol} ${ratio.toFixed(2)}x deeper pool reserve`;
+        verdictText = `${deeper.symbol} holds ${ratio.toFixed(2)}x larger Solana DEX reserve (${formatCompactUsd(deeper.reserveUsd.value!)}) than ${shallower.symbol} (${formatCompactUsd(shallower.reserveUsd.value!)}).${mcapGapNote}`;
+      }
       registerDerivedInsightEvidence(
         evidenceMap,
         id,
         `Pairwise Depth Verdict (${a.symbol} vs ${b.symbol})`,
-        deeper.mintAddress,
+        targetMint,
         formula,
         formatted,
         inputs,
         nowIso,
-        `${a.symbol}_reserve=${resA}; ${b.symbol}_reserve=${resB}`
+        `${a.symbol}_reserve=${resA}; ${b.symbol}_reserve=${resB}`,
+        guardrail
       );
       insights.unshift({
         insightId: id,
-        mintAddress: deeper.mintAddress,
+        mintAddress: targetMint,
         symbol: `${a.symbol} vs ${b.symbol}`,
         title: 'Head-to-Head Lead Verdict',
         formulaId: 'PAIRWISE_DEPTH_VERDICT',
         formulaExpression: formula,
         formattedValue: formatted,
         status: mcapGapNote ? 'CAUTION' : 'VERIFIED',
-        verdictText: `${deeper.symbol} holds ${ratio.toFixed(2)}x larger Solana DEX reserve (${formatCompactUsd(deeper.reserveUsd.value!)}) than ${shallower.symbol} (${formatCompactUsd(shallower.reserveUsd.value!)}).${mcapGapNote}`,
-        guardrailNote: 'Strict pairwise comparison binds every numeric ratio to verified MintBrief evidence spans.',
+        verdictText,
+        guardrailNote: guardrail,
         evidenceId: id,
         inputEvidenceIds: inputs,
       });
@@ -689,6 +815,7 @@ export function buildResearchBrief(
 
   for (const snap of snapshots) {
     const labelPrefix = `${snap.symbol} (${shortAddress(snap.mintAddress)})`;
+    const auth = getAuthorityStates(snap);
 
     // 1. Price USD
     if (snap.priceUsd.value !== null && Number.isFinite(snap.priceUsd.value)) {
@@ -814,16 +941,24 @@ export function buildResearchBrief(
       pushMissingRefusal(refusals, snap.mintAddress, 'volume24hUsd', '24h Volume (USD)', snap.volume24hUsd, nowIso);
     }
 
-    // 7. On-Chain Mint Supply & Decimals (Solana Mainnet RPC)
+    // 7. On-Chain / API Supply (never claim Solana slot unless transport === SOLANA_MAINNET_RPC!)
     if (snap.totalSupplyUi.value !== null && Number.isFinite(snap.totalSupplyUi.value)) {
       const formatted = formatTokenSupply(snap.totalSupplyUi.value);
       const claimId = `claim-${snap.mintAddress}-supplyUi`;
-      registerEvidence(evidenceMap, claimId, `${snap.symbol} On-Chain Supply`, snap.mintAddress, snap.totalSupplyUi, formatted);
+      registerEvidence(evidenceMap, claimId, `${snap.symbol} Token Supply`, snap.mintAddress, snap.totalSupplyUi, formatted);
+      const verifiedOnRpc =
+        snap.totalSupplyUi.sourceTransport === 'SOLANA_MAINNET_RPC' &&
+        snap.totalSupplyUi.solanaSlot !== undefined;
+      const isPinnedFixture = snap.totalSupplyUi.sourceTransport === 'DETERMINISTIC_FIXTURE';
       claims.push({
         claimId,
         category: 'ONCHAIN_RISK',
-        label: 'SPL Supply',
-        text: `${labelPrefix} reports ${formatted} tokens in on-chain SPL supply verified at Solana slot.`,
+        label: verifiedOnRpc ? 'SPL Supply' : isPinnedFixture ? 'Fixture Supply' : 'Reported Supply',
+        text: verifiedOnRpc
+          ? `${labelPrefix} reports ${formatted} tokens in on-chain SPL supply verified at Solana slot #${snap.totalSupplyUi.solanaSlot!.toLocaleString('en-US')}.`
+          : isPinnedFixture
+            ? `${labelPrefix} reports ${formatted} tokens in pinned offline supply fixture.`
+            : `${labelPrefix} reports ${formatted} tokens in supply via ${snap.totalSupplyUi.sourceTransport}.`,
         numericValueText: formatted,
         mintAddress: snap.mintAddress,
         evidenceId: claimId,
@@ -832,21 +967,20 @@ export function buildResearchBrief(
       pushMissingRefusal(refusals, snap.mintAddress, 'totalSupplyUi', 'On-Chain SPL Supply', snap.totalSupplyUi, nowIso);
     }
 
-    // 8. Mint & Freeze Authority (distinguish explicit null vs absent/unverified field!)
-    const authorityPresent = snap.authorityFieldsPresent !== false;
-    if (!snap.mintAuthority.errorNote && authorityPresent) {
+    // 8. Mint & Freeze Authority (uses unified getAuthorityStates)
+    if (auth.mint !== 'UNKNOWN') {
       const mintAuthText =
-        snap.mintAuthority.value === null
+        auth.mint === 'REVOKED'
           ? 'Revoked (explicit null)'
-          : `ACTIVE (${shortAddress(snap.mintAuthority.value)})`;
+          : `ACTIVE (${shortAddress(snap.mintAuthority.value || '')})`;
       const claimId = `claim-${snap.mintAddress}-mintAuthority`;
       registerEvidence(evidenceMap, claimId, `${snap.symbol} Mint Authority`, snap.mintAddress, snap.mintAuthority, mintAuthText);
-      if (snap.mintAuthority.value !== null) {
+      if (auth.mint === 'ACTIVE') {
         claims.push({
           claimId,
           category: 'ONCHAIN_RISK',
           label: 'Mint Authority Risk',
-          text: `${labelPrefix} retains an active mint authority (${shortAddress(snap.mintAuthority.value)}), allowing additional token supply issuance.`,
+          text: `${labelPrefix} retains an active mint authority (${shortAddress(snap.mintAuthority.value || '')}), allowing additional token supply issuance.`,
           numericValueText: 'Active Authority',
           mintAddress: snap.mintAddress,
           evidenceId: claimId,
@@ -856,19 +990,19 @@ export function buildResearchBrief(
       pushMissingRefusal(refusals, snap.mintAddress, 'mintAuthority', 'SPL Mint Authority', snap.mintAuthority, nowIso);
     }
 
-    if (!snap.freezeAuthority.errorNote && authorityPresent) {
+    if (auth.freeze !== 'UNKNOWN') {
       const freezeAuthText =
-        snap.freezeAuthority.value === null
+        auth.freeze === 'REVOKED'
           ? 'Revoked (explicit null)'
-          : `ACTIVE (${shortAddress(snap.freezeAuthority.value)})`;
+          : `ACTIVE (${shortAddress(snap.freezeAuthority.value || '')})`;
       const claimId = `claim-${snap.mintAddress}-freezeAuthority`;
       registerEvidence(evidenceMap, claimId, `${snap.symbol} Freeze Authority`, snap.mintAddress, snap.freezeAuthority, freezeAuthText);
-      if (snap.freezeAuthority.value !== null) {
+      if (auth.freeze === 'ACTIVE') {
         claims.push({
           claimId,
           category: 'ONCHAIN_RISK',
           label: 'Freeze Authority Risk',
-          text: `${labelPrefix} retains an active freeze authority (${shortAddress(snap.freezeAuthority.value)}), permitting holder account freezes.`,
+          text: `${labelPrefix} retains an active freeze authority (${shortAddress(snap.freezeAuthority.value || '')}), permitting holder account freezes.`,
           numericValueText: 'Active Freeze',
           mintAddress: snap.mintAddress,
           evidenceId: claimId,
@@ -878,7 +1012,7 @@ export function buildResearchBrief(
       pushMissingRefusal(refusals, snap.mintAddress, 'freezeAuthority', 'SPL Freeze Authority', snap.freezeAuthority, nowIso);
     }
 
-    // 9. Optional Top-10 Holder Concentration (refuses honestly when RPC returns 429 or custom RPC not provided)
+    // 9. Optional Top-10 Holder Concentration
     if (snap.top10ConcentrationPct.value !== null && Number.isFinite(snap.top10ConcentrationPct.value)) {
       const formatted = `${snap.top10ConcentrationPct.value.toFixed(2)}%`;
       const claimId = `claim-${snap.mintAddress}-top10ConcentrationPct`;
@@ -931,19 +1065,22 @@ export function buildResearchBrief(
     }
   }
 
-  // Derive deterministic formula-bound analytical insights
   const insights = deriveInsights(snapshots, evidenceMap, nowIso);
+  const nonRefusedInsights = insights.filter((i) => i.status !== 'REFUSED');
+  const boundDerived = nonRefusedInsights.filter(
+    (i) => Boolean(i.evidenceId && evidenceMap[i.evidenceId])
+  );
 
   const boundClaims = claims.filter((c) => Boolean(evidenceMap[c.evidenceId]));
   const coveragePct =
     claims.length === 0 ? 100 : Math.round((boundClaims.length / claims.length) * 1000) / 10;
 
+  // Value-sensitive digest: hashes actual numeric values, raw values, and pool breakdowns!
   const digest = computeDeterministicProofDigest({
     lockedMints,
-    claims: claims.map((c) => c.claimId),
-    insights: insights.map((i) => `${i.insightId}:${i.status}`),
-    refusals: refusals.map((r) => r.refusalId),
-    evidenceIds: Object.keys(evidenceMap),
+    claimValues: claims.map((c) => [c.claimId, c.numericValueText, evidenceMap[c.evidenceId]?.rawValue]),
+    insightValues: insights.map((i) => [i.insightId, i.status, i.formattedValue, i.evidenceId ? evidenceMap[i.evidenceId]?.rawValue : null]),
+    refusals: refusals.map((r) => [r.refusalId, r.reasonCode]),
   });
 
   const finalTrace: AgentTraceStep[] = [
@@ -956,7 +1093,7 @@ export function buildResearchBrief(
       transport: 'DERIVED_ENGINE',
       status: insights.some((i) => i.status === 'REFUSED') ? 'REFUSED' : 'OK',
       durationMs: 1,
-      summary: `Synthesized ${insights.length} analytical insights (${insights.filter((i) => i.status !== 'REFUSED').length} bound, ${insights.filter((i) => i.status === 'REFUSED').length} refused); ${boundClaims.length}/${claims.length} claims bound (100%).`,
+      summary: `Synthesized ${insights.length} analytical insights (${nonRefusedInsights.length} bound, ${insights.length - nonRefusedInsights.length} refused); ${boundClaims.length}/${claims.length} base claims bound (100%).`,
       linkedClaimIds: claims.map((c) => c.claimId),
     },
   ];
@@ -978,8 +1115,75 @@ export function buildResearchBrief(
       totalNumericClaims: claims.length,
       boundNumericClaims: boundClaims.length,
       evidenceCoveragePct: coveragePct,
+      totalDerivedInsights: nonRefusedInsights.length,
+      boundDerivedInsights: boundDerived.length,
       totalRefusals: refusals.length,
     },
-    proofDigest: digest,
+  proofDigest: digest,
   };
+}
+
+export interface AsyncEpochGuard {
+  nextEpoch(): () => boolean;
+  invalidate(): void;
+  currentEpoch(): number;
+}
+
+/**
+ * Monotonic request epoch guard preventing slow out-of-order live fetches
+ * from committing stale state over newer queries or offline replays.
+ */
+export function createAsyncEpochGuard(): AsyncEpochGuard {
+  let epoch = 0;
+  return {
+    nextEpoch() {
+      const captured = ++epoch;
+      return () => captured !== epoch;
+    },
+    invalidate() {
+      epoch += 1;
+    },
+    currentEpoch() {
+      return epoch;
+    },
+  };
+}
+
+/**
+ * Enforces strict separation between live wallet balance checks and offline
+ * sandbox/eval replay views so live holdings are never valued with fixture prices.
+ */
+export function isLiveWalletCheckAllowed(mode: DataMode): boolean {
+  return mode === 'LIVE_API';
+}
+
+export interface WalletWorkflowDeps {
+  guard: AsyncEpochGuard;
+  getCurrentMode: () => DataMode;
+  connectWallet: () => Promise<string | null>;
+  onValidPubkey?: (walletAddress: string) => void;
+  fetchWalletHolding: (walletAddress: string, isStale: () => boolean) => Promise<void>;
+}
+
+/**
+ * Coordinates browser wallet connection + SPL RPC balance lookup while checking
+ * both the monotonic epoch guard and live-mode predicate after await boundaries
+ * so an async wallet prompt resolving after unmount or mode change executes zero RPC calls
+ * and never mutates superseded component state.
+ */
+export async function runGuardedWalletConnect(
+  deps: WalletWorkflowDeps
+): Promise<'EXECUTED' | 'ABORTED_STALE_OR_OFFLINE' | 'NO_PUBKEY'> {
+  if (!isLiveWalletCheckAllowed(deps.getCurrentMode())) return 'ABORTED_STALE_OR_OFFLINE';
+  const isStale = deps.guard.nextEpoch();
+  const pubkey = await deps.connectWallet();
+  if (isStale() || !isLiveWalletCheckAllowed(deps.getCurrentMode())) {
+    return 'ABORTED_STALE_OR_OFFLINE';
+  }
+  if (!pubkey) return 'NO_PUBKEY';
+  deps.onValidPubkey?.(pubkey);
+  await deps.fetchWalletHolding(pubkey, isStale);
+  return isStale() || !isLiveWalletCheckAllowed(deps.getCurrentMode())
+    ? 'ABORTED_STALE_OR_OFFLINE'
+    : 'EXECUTED';
 }

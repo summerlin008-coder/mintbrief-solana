@@ -11,6 +11,23 @@ interface ProvenanceRailProps {
   onSelectEvidence?: (span: EvidenceSpan) => void;
 }
 
+function getReceiptLabel(span: EvidenceSpan): string {
+  switch (span.sourceTransport) {
+    case 'DERIVED_ENGINE':
+      return 'Operand Provenance & Formula Guardrail';
+    case 'COINGECKO_MCP_STREAMABLE':
+      return 'Executed CoinGecko MCP Receipt';
+    case 'SOLANA_MAINNET_RPC':
+      return 'Solana Mainnet RPC Receipt';
+    case 'DETERMINISTIC_FIXTURE':
+      return span.pinnedOriginNote
+        ? `Pinned Fixture Replay Receipt (${span.pinnedOriginNote})`
+        : 'Pinned Fixture Replay Receipt';
+    default:
+      return span.mcpExecutionNote || 'REST Receipt · MCP Equivalent (Not Run in CORS Browser)';
+  }
+}
+
 export function ProvenanceRail({
   selectedEvidence,
   brief,
@@ -51,7 +68,7 @@ export function ProvenanceRail({
     if (!brief) return;
     const lines = [
       `# MintBrief Audited Research Brief (${brief.proofDigest})`,
-      `Mode: ${brief.mode} | Coverage: ${brief.metrics.evidenceCoveragePct}% | Generated: ${brief.generatedAtIso}`,
+      `Mode: ${brief.mode} | Base Coverage: ${brief.metrics.evidenceCoveragePct}% | Derived: ${brief.metrics.boundDerivedInsights}/${brief.metrics.totalDerivedInsights} | Generated: ${brief.generatedAtIso}`,
       '',
       '## Analytical Insights',
       ...brief.insights.map(
@@ -131,7 +148,7 @@ export function ProvenanceRail({
                 </span>
               )}
             </div>
-            <div className="mono" style={{ fontSize: 17, fontWeight: 600, color: '#5eead4' }}>
+            <div className="mono" style={{ fontSize: 16, fontWeight: 600, color: '#5eead4' }}>
               {selectedEvidence.formattedValue}
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 2 }}>
@@ -142,7 +159,7 @@ export function ProvenanceRail({
 
           {selectedEvidence.formulaExpression && (
             <div className="kv-block compact">
-              <span className="kv-label">Formula & Input Operands</span>
+              <span className="kv-label">Formula &amp; Input Operands</span>
               <div className="kv-val" style={{ color: '#5eead4' }}>
                 {selectedEvidence.formulaExpression}
               </div>
@@ -177,8 +194,8 @@ export function ProvenanceRail({
           </div>
 
           <div className="kv-block compact">
-            <span className="kv-label">JSON Field Path</span>
-            <div className="kv-val">{selectedEvidence.jsonPath}</div>
+            <span className="kv-label">JSON Field Path / Operands</span>
+            <div className="kv-val" style={{ fontSize: 11 }}>{selectedEvidence.jsonPath}</div>
           </div>
 
           <div className="kv-block compact">
@@ -213,7 +230,7 @@ export function ProvenanceRail({
           </div>
 
           <div className="kv-block compact">
-            <span className="kv-label">Fetch Timestamp (UTC) & Solana Slot</span>
+            <span className="kv-label">Fetch Timestamp (UTC) &amp; Solana Slot</span>
             <div className="kv-val" style={{ fontSize: 11 }}>
               {selectedEvidence.fetchedAtIso}
               {selectedEvidence.solanaSlot !== undefined && (
@@ -225,9 +242,7 @@ export function ProvenanceRail({
           </div>
 
           <div className="kv-block compact">
-            <span className="kv-label">
-              Equivalent MCP SDK Call (CLI verified via npm run mcp:probe)
-            </span>
+            <span className="kv-label">{getReceiptLabel(selectedEvidence)}</span>
             <div className="kv-val" style={{ fontSize: 11, color: '#cbd5e1' }}>
               {selectedEvidence.mcpEquivalentSnippet}
             </div>

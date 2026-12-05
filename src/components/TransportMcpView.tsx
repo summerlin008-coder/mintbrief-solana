@@ -43,19 +43,19 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
     setMcpTesting(true);
     const res = await executeOptionalMcpBridgeCall(
       mcpBridgeUrl.trim(),
-      'async function run(client) { return await client.simple.tokenPrice.getID("solana", { contract_addresses: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", vs_currencies: "usd" }); }'
+      'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'
     );
     setMcpTesting(false);
     setMcpTestOutput(
       res.ok
-        ? `Live Streamable HTTP MCP Session ${res.sessionId}:\n${res.resultText?.slice(0, 400)}`
+        ? `Live Streamable HTTP MCP Session ${res.sessionId} -> BONK USD = $${res.priceUsd}:\n${res.resultText?.slice(0, 400)}`
         : `MCP Bridge call failed: ${res.error}`
     );
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* API Settings & Optional CoinGecko Key */}
+      {/* API Settings & Optional CoinGecko Key (2-column desktop grid so full URLs fit untruncated) */}
       <div className="surface-panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <KeyRound size={17} color="#14b8a6" />
@@ -67,13 +67,7 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
           browser storage, never bundled) or a CORS-enabled Streamable HTTP MCP proxy endpoint.
         </p>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap: 10,
-          }}
-        >
+        <div className="transport-config-grid">
           <div className="kv-block">
             <label className="kv-label" htmlFor="cg-key-input">
               Optional CoinGecko API Key
@@ -126,7 +120,7 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
               className="query-input"
               value={mcpBridgeUrl}
               onChange={(e) => setMcpBridgeUrl(e.target.value)}
-              placeholder="Leave empty unless running CORS proxy"
+              placeholder="Leave empty unless running CORS MCP proxy"
             />
           </div>
         </div>
@@ -169,7 +163,7 @@ export function TransportMcpView({ settings, onSaveSettings }: TransportMcpViewP
           CoinGecko public MCP at https://mcp.api.coingecko.com/mcp uses Streamable HTTP with an
           Mcp-Session-Id handshake and does not emit browser CORS preflight headers. Browser sessions
           execute live CORS-enabled CoinGecko REST endpoints directly (labeled honestly as REST),
-          while CLI/agent runtimes execute live Streamable HTTP MCP via:
+          or consume a configured CORS MCP Bridge directly as primary price source.
         </p>
         <div className="well-panel mono" style={{ fontSize: 12, color: '#5eead4' }}>
           npm run mcp:probe

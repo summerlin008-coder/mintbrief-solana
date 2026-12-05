@@ -37,12 +37,15 @@ export interface RunTraceCollector {
   add: (step: Omit<AgentTraceStep, 'order'>) => string;
 }
 
-export function createRunTraceCollector(): RunTraceCollector {
+export function createRunTraceCollector(
+  onUpdate?: (steps: AgentTraceStep[]) => void
+): RunTraceCollector {
   const steps: AgentTraceStep[] = [];
   return {
     steps,
     add(step) {
       steps.push({ ...step, order: steps.length + 1 });
+      onUpdate?.([...steps]);
       return step.stepId;
     },
   };
@@ -53,6 +56,7 @@ const DEFAULT_SOLANA_RPC =
 
 const CACHE_TTL_MS = 45_000;
 const responseCache = new Map<string, { expiresAt: number; data: unknown; fetchedAtIso: string }>();
+let cgSimpleCooldownUntil = 0;
 
 export function getDefaultSettings(): ApiSettings {
   let savedKey = '';
@@ -139,9 +143,14 @@ function decodeHtmlEntities(input: string): string {
 }
 
 function parseFinite(val: unknown): number | null {
-  if (val === null || val === undefined || val === '') return null;
-  const num = typeof val === 'number' ? val : Number(val);
-  return Number.isFinite(num) ? num : null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
 }
 
 async function fetchJsonWithLog<T>(
@@ -153,7 +162,8 @@ async function fetchJsonWithLog<T>(
     collector?: RunTraceCollector;
     toolName: string;
     mcpEquivalent: string;
-  }
+  },
+  maxAttempts = 2
 ): Promise<{ data: T; fetchedAtIso: string; callId: string; fromCache: boolean }> {
   const cacheKey = `${url}::${headers['x-cg-pro-api-key'] || headers['x-cg-demo-api-key'] || 'public'}`;
   const callId = `call-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -183,14 +193,14 @@ async function fetchJsonWithLog<T>(
 
   let res: Response | null = null;
   let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
       break;
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 350));
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 750));
       }
     }
   }
@@ -394,20 +404,102 @@ async function solanaRpcCall<T>(
   };
 }
 
+export interface McpBridgePriceResponse {
+  ok: boolean;
+  callId: string;
+  fetchedAtIso: string;
+  endpoint: string;
+  sessionId?: string;
+  priceUsd?: number;
+  rawPrice?: number | string;
+  jsonPath?: string;
+  resultText?: string;
+  error?: string;
+}
+
 /**
- * Optional browser execution through a user-supplied CORS-enabled CoinGecko MCP Bridge URL.
- * Returns null cleanly when no bridge URL is configured, never faking Streamable HTTP MCP in-browser.
+ * Parses a Streamable HTTP MCP JSON or SSE payload (`data: {...}`) and strictly validates
+ * JSON-RPC errors, MCP `isError`, mint key match, and finite numeric USD price.
+ */
+export function parseMcpTokenPricePayload(
+  rawBody: string,
+  mintAddress: string
+): { ok: boolean; priceUsd?: number; rawPrice?: number | string; error?: string } {
+  const trimmed = rawBody.trim();
+  const candidateJsonStrings: string[] = [];
+
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (line.startsWith('data:')) {
+      candidateJsonStrings.push(line.slice(5).trim());
+    }
+  }
+  if (candidateJsonStrings.length === 0 && trimmed.startsWith('{')) {
+    candidateJsonStrings.push(trimmed);
+  }
+
+  for (const rawJson of candidateJsonStrings) {
+    try {
+      const rpcObj = JSON.parse(rawJson) as {
+        error?: { message?: string; code?: number };
+        result?: {
+          isError?: boolean;
+          content?: Array<{ type?: string; text?: string }>;
+        };
+      };
+      if (rpcObj.error) {
+        return { ok: false, error: `MCP JSON-RPC error: ${rpcObj.error.message || rpcObj.error.code}` };
+      }
+      if (rpcObj.result?.isError) {
+        const errTxt = rpcObj.result.content?.map((c) => c.text).join(' ') || 'MCP tool returned isError=true';
+        return { ok: false, error: errTxt };
+      }
+      const textContent = rpcObj.result?.content?.find((c) => typeof c.text === 'string')?.text;
+      if (!textContent) continue;
+      const inner = JSON.parse(textContent) as {
+        result?: Record<string, { usd?: number | string | null }>;
+        [mint: string]: unknown;
+      };
+      const container = inner.result ?? inner;
+      // Solana Base58 mint addresses are strictly case-sensitive — never use .toLowerCase()
+      const entry = Object.prototype.hasOwnProperty.call(container, mintAddress)
+        ? (container[mintAddress] as { usd?: number | string | null } | undefined)
+        : undefined;
+      const parsedUsd = parseFinite(entry?.usd);
+      if (parsedUsd !== null && entry?.usd !== undefined && entry?.usd !== null) {
+        return { ok: true, priceUsd: parsedUsd, rawPrice: entry.usd };
+      }
+      return { ok: false, error: `MCP response lacked finite numeric usd price for ${mintAddress}` };
+    } catch {
+      // Try next SSE line if malformed
+    }
+  }
+  return { ok: false, error: 'Unable to parse valid MCP JSON-RPC / SSE payload' };
+}
+
+/**
+ * Executes an allowlisted read-only CoinGecko MCP query against a user-supplied CORS-enabled
+ * Streamable HTTP MCP Bridge URL. Validates JSON-RPC/tool errors and extracts verified price data.
  */
 export async function executeOptionalMcpBridgeCall(
   bridgeUrl: string,
-  codeSnippet: string,
+  mintAddress: string,
   collector?: RunTraceCollector
-): Promise<{ ok: boolean; resultText?: string; sessionId?: string; error?: string }> {
+): Promise<McpBridgePriceResponse> {
   const cleanUrl = bridgeUrl.trim();
-  if (!cleanUrl) return { ok: false, error: 'No MCP bridge URL configured' };
+  const callId = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+  const fetchedAtIso = new Date().toISOString();
+  if (!cleanUrl) {
+    return {
+      ok: false,
+      callId,
+      fetchedAtIso,
+      endpoint: '',
+      error: 'No MCP bridge URL configured',
+    };
+  }
 
+  const codeSnippet = `async function run(client) { return await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd", include_market_cap: true, include_24hr_vol: true }); }`;
   const started = performance.now();
-  const callId = `mcp-${Date.now().toString(36)}`;
   try {
     const initRes = await fetch(cleanUrl, {
       method: 'POST',
@@ -422,7 +514,7 @@ export async function executeOptionalMcpBridgeCall(
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'mintbrief-browser-mcp', version: '4.0.0' },
+          clientInfo: { name: 'mintbrief-browser-mcp', version: '5.0.0' },
         },
       }),
       signal: AbortSignal.timeout(8000),
@@ -454,8 +546,18 @@ export async function executeOptionalMcpBridgeCall(
 
     const text = await execRes.text();
     const durationMs = Math.round(performance.now() - started);
+    if (!execRes.ok) {
+      throw new Error(`MCP execute returned HTTP ${execRes.status}`);
+    }
+
+    const parsed = parseMcpTokenPricePayload(text, mintAddress);
+    if (!parsed.ok || parsed.priceUsd === undefined) {
+      throw new Error(parsed.error || 'MCP payload lacked numeric price');
+    }
+
+    const doneIso = new Date().toISOString();
     recordTransportLog({
-      timestampIso: new Date().toISOString(),
+      timestampIso: doneIso,
       transport: 'COINGECKO_MCP_STREAMABLE',
       method: 'POST',
       endpoint: cleanUrl,
@@ -468,16 +570,27 @@ export async function executeOptionalMcpBridgeCall(
       toolName: 'coingecko_mcp.execute',
       mcpEquivalent: `Live Streamable HTTP MCP (${cleanUrl})`,
       transport: 'COINGECKO_MCP_STREAMABLE',
-      status: execRes.ok ? 'OK' : 'ERROR',
+      status: 'OK',
       durationMs,
-      summary: `Live MCP execute HTTP ${execRes.status} (session ${sessionId.slice(0, 10)}...)`,
+      summary: `Live MCP execute HTTP ${execRes.status} supplied $${parsed.priceUsd} (session ${sessionId.slice(0, 10)}...)`,
     });
-    return { ok: execRes.ok, resultText: text, sessionId };
+    return {
+      ok: true,
+      callId,
+      fetchedAtIso: doneIso,
+      endpoint: cleanUrl,
+      sessionId,
+      priceUsd: parsed.priceUsd,
+      rawPrice: parsed.rawPrice,
+      jsonPath: `result['${mintAddress}'].usd`,
+      resultText: text,
+    };
   } catch (err) {
     const durationMs = Math.round(performance.now() - started);
     const msg = err instanceof Error ? err.message : 'MCP bridge call failed';
+    const errIso = new Date().toISOString();
     recordTransportLog({
-      timestampIso: new Date().toISOString(),
+      timestampIso: errIso,
       transport: 'COINGECKO_MCP_STREAMABLE',
       method: 'POST',
       endpoint: cleanUrl,
@@ -493,9 +606,9 @@ export async function executeOptionalMcpBridgeCall(
       transport: 'COINGECKO_MCP_STREAMABLE',
       status: 'ERROR',
       durationMs,
-      summary: `MCP bridge error: ${msg}`,
+      summary: `MCP bridge failed (${msg})`,
     });
-    return { ok: false, error: msg };
+    return { ok: false, callId, fetchedAtIso: errIso, endpoint: cleanUrl, error: msg };
   }
 }
 
@@ -544,7 +657,7 @@ export async function searchSolanaCandidates(
   const { baseUrl, headers, transport } = getOnchainBase(settings);
   const url = `${baseUrl}/search/pools?query=${encodeURIComponent(term)}&network=solana&include=base_token,quote_token,dex`;
 
-  const { data, fetchedAtIso } = await fetchJsonWithLog<GtSearchPoolsResponse>(
+  const { data, fetchedAtIso, callId } = await fetchJsonWithLog<GtSearchPoolsResponse>(
     url,
     transport,
     headers,
@@ -593,10 +706,18 @@ export async function searchSolanaCandidates(
     const topDexName = includedDex.get(dexId) || dexId || null;
 
     const exactSymbolMatch = symbol.toUpperCase() === termUpper;
-    const matchType = exactSymbolMatch ? 'EXACT_SYMBOL' : 'FUZZY_MATCH';
+    const nameOrSymbolContains =
+      symbol.toUpperCase().includes(termUpper) || name.toUpperCase().includes(termUpper);
+    const matchType: TokenCandidate['matchType'] = exactSymbolMatch
+      ? 'EXACT_SYMBOL'
+      : nameOrSymbolContains
+        ? 'NAME_CONTAINS'
+        : 'FUZZY_MATCH';
     const matchReason = exactSymbolMatch
       ? `Exact symbol "${symbol}" on Solana (${topDexName || 'DEX'})`
-      : `Fuzzy pool search match "${symbol}" on Solana (${topDexName || 'DEX'})`;
+      : nameOrSymbolContains
+        ? `Related name/symbol match "${symbol}" on Solana (${topDexName || 'DEX'})`
+        : `Fuzzy pool match "${symbol}" on Solana (${topDexName || 'DEX'})`;
 
     const authUnknown: AuthorityStatus = 'UNKNOWN';
     byMint.set(mintAddress, {
@@ -620,8 +741,11 @@ export async function searchSolanaCandidates(
       matchReason,
       matchType,
       rawPoolIndex,
+      searchTransport: transport,
+      searchCallId: callId,
       searchEndpoint: url,
       searchFetchedAtIso: fetchedAtIso,
+      searchFallbackNote: 'Pool discovery executed via CoinGecko Onchain REST (MCP search bridge not invoked)',
     });
   });
 
@@ -698,44 +822,6 @@ export async function fetchLiveTokenSnapshot(
 
   const sanitizedTokenReq = redactRequestSummary(`GET ${tokenUrl}`);
 
-  // CoinGecko v3 simple/token_price enrichment for 24h change & canonical MCAP
-  const cgBase = getCgV3Base(settings);
-  const simpleUrl = `${cgBase.baseUrl}/simple/token_price/solana?contract_addresses=${mintAddress}&vs_currencies=usd&include_market_cap=true&include_24hr_vol=true&include_24hr_change=true`;
-  let cgSimplePrice: Record<string, Record<string, number | null>> | null = null;
-  let cgSimpleTime = gtTime;
-  let cgSimpleCallId: string | undefined;
-  let cgSimpleError: string | undefined;
-
-  try {
-    const simpleRes = await fetchJsonWithLog<Record<string, Record<string, number | null>>>(
-      simpleUrl,
-      'COINGECKO_API_V3',
-      cgBase.headers,
-      forceFresh,
-      {
-        collector,
-        toolName: 'coingecko_v3.simple_token_price',
-        mcpEquivalent: `Equivalent MCP: client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd" })`,
-      }
-    );
-    cgSimplePrice = simpleRes.data;
-    cgSimpleTime = simpleRes.fetchedAtIso;
-    cgSimpleCallId = simpleRes.callId;
-  } catch (err) {
-    cgSimpleError = err instanceof Error ? err.message : 'CoinGecko simple price unavailable';
-  }
-
-  const simpleEntry = cgSimplePrice?.[mintAddress] || cgSimplePrice?.[mintAddress.toLowerCase()];
-
-  // Optional live MCP bridge call if user configured a CORS-enabled Streamable HTTP bridge
-  if (settings.coingeckoMcpBridgeUrl.trim()) {
-    await executeOptionalMcpBridgeCall(
-      settings.coingeckoMcpBridgeUrl,
-      `async function run(client) { return await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd", include_market_cap: true }); }`,
-      collector
-    );
-  }
-
   // Record original rawPoolIndex in included[] BEFORE sorting by reserve!
   const topPools: PoolLiquidityEntry[] = [];
   (gtPayload.included || []).forEach((item, rawPoolIndex) => {
@@ -758,17 +844,74 @@ export async function fetchLiveTokenSnapshot(
   const primaryPool = topPools[0];
   const primaryPoolChange24h = primaryPool?.priceChange24hPct ?? null;
 
-  // Live Solana Mainnet RPC verification for Mint Authority, Freeze Authority, Supply & Slot
+  // CoinGecko v3 simple/token_price enrichment: invoke when API key is configured,
+  // or when GeckoTerminal omitted price, mapped market cap, or 24h change (subject to burst cooldown).
+  const cgBase = getCgV3Base(settings);
+  const simpleUrl = `${cgBase.baseUrl}/simple/token_price/solana?contract_addresses=${mintAddress}&vs_currencies=usd&include_market_cap=true&include_24hr_vol=true&include_24hr_change=true`;
+  let cgSimplePrice: Record<string, Record<string, number | null>> | null = null;
+  let cgSimpleTime = gtTime;
+  let cgSimpleCallId: string | undefined;
+  let cgSimpleError: string | undefined;
+
+  const needsCgSimpleEnrichment =
+    Boolean(settings.coingeckoApiKey.trim()) ||
+    parseFinite(attrs.price_usd) === null ||
+    (parseFinite(attrs.market_cap_usd) === null && Boolean(attrs.coingecko_coin_id)) ||
+    primaryPoolChange24h === null;
+
+  if (needsCgSimpleEnrichment && (settings.coingeckoApiKey.trim() || Date.now() >= cgSimpleCooldownUntil)) {
+    try {
+      const simpleRes = await fetchJsonWithLog<Record<string, Record<string, number | null>>>(
+        simpleUrl,
+        'COINGECKO_API_V3',
+        cgBase.headers,
+        forceFresh,
+        {
+          collector,
+          toolName: 'coingecko_v3.simple_token_price',
+          mcpEquivalent: `Equivalent MCP: client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd" })`,
+        },
+        1
+      );
+      cgSimplePrice = simpleRes.data;
+      cgSimpleTime = simpleRes.fetchedAtIso;
+      cgSimpleCallId = simpleRes.callId;
+    } catch (err) {
+      if (!settings.coingeckoApiKey.trim()) {
+        cgSimpleCooldownUntil = Date.now() + 120_000;
+      }
+      cgSimpleError = err instanceof Error ? err.message : 'CoinGecko simple price unavailable';
+    }
+  }
+
+  // Case-sensitive exact Solana mint key lookup on CoinGecko v3 simple price
+  const simpleEntry =
+    cgSimplePrice && Object.prototype.hasOwnProperty.call(cgSimplePrice, mintAddress)
+      ? cgSimplePrice[mintAddress]
+      : undefined;
+
+  // Optional live MCP bridge call: if configured & successful, its response ACTUALLY supplies priceObs!
+  let mcpPriceRes: McpBridgePriceResponse | null = null;
+  if (settings.coingeckoMcpBridgeUrl.trim()) {
+    mcpPriceRes = await executeOptionalMcpBridgeCall(
+      settings.coingeckoMcpBridgeUrl,
+      mintAddress,
+      collector
+    );
+  }
+
+  // Live Solana Mainnet RPC verification — decouple supply/decimals from authorityFieldsPresent!
   const rpcUrl = settings.solanaRpcUrl.trim() || DEFAULT_SOLANA_RPC;
   let mintAuthVal: string | null = null;
   let freezeAuthVal: string | null = null;
   let authorityFieldsPresent = false;
-  let supplyUiVal: number | null = parseFinite(attrs.normalized_total_supply);
-  let decimalsVal: number | null = attrs.decimals ?? null;
+  let rpcSupplyUiVal: number | null = null;
+  let rpcSupplyRawAtomic: string | null = null;
+  let rpcDecimalsVal: number | null = null;
   let rpcSlot: number | undefined;
   let rpcTime = gtTime;
   let rpcCallId: string | undefined;
-  let rpcError: string | undefined;
+  let rpcAuthError: string | undefined;
 
   try {
     const accRes = await solanaRpcCall<{
@@ -798,17 +941,21 @@ export async function fetchLiveTokenSnapshot(
       mintAuthVal = authorityFieldsPresent ? (parsedInfo.mintAuthority ?? null) : null;
       freezeAuthVal = authorityFieldsPresent ? (parsedInfo.freezeAuthority ?? null) : null;
       if (!authorityFieldsPresent) {
-        rpcError = `Solana RPC parsed account for ${shortAddress(mintAddress)} lacked explicit mintAuthority/freezeAuthority keys.`;
+        rpcAuthError = `Solana RPC parsed account for ${shortAddress(mintAddress)} lacked explicit mintAuthority/freezeAuthority keys.`;
       }
-      if (typeof parsedInfo.decimals === 'number') decimalsVal = parsedInfo.decimals;
-      if (parsedInfo.supply && decimalsVal !== null) {
-        supplyUiVal = Number(parsedInfo.supply) / Math.pow(10, decimalsVal);
+      if (typeof parsedInfo.decimals === 'number') {
+        rpcDecimalsVal = parsedInfo.decimals;
+      }
+      if (parsedInfo.supply && rpcDecimalsVal !== null) {
+        rpcSupplyRawAtomic = parsedInfo.supply;
+        const scaled = Number(parsedInfo.supply) / Math.pow(10, rpcDecimalsVal);
+        if (Number.isFinite(scaled)) rpcSupplyUiVal = scaled;
       }
     } else {
-      rpcError = `Solana RPC returned unparsed or null account for ${shortAddress(mintAddress)}`;
+      rpcAuthError = `Solana RPC returned unparsed or null account for ${shortAddress(mintAddress)}`;
     }
   } catch (err) {
-    rpcError = err instanceof Error ? err.message : 'Solana RPC account inspection failed';
+    rpcAuthError = err instanceof Error ? err.message : 'Solana RPC account inspection failed';
   }
 
   let top10SharePct: number | null = null;
@@ -823,57 +970,109 @@ export async function fetchLiveTokenSnapshot(
     rpcUrl !== 'https://api.mainnet-beta.solana.com';
 
   if (isCustomRpc) {
-    try {
-      const largest = await solanaRpcCall<{
-        context: { slot: number };
-        value?: Array<{ uiAmount?: number | null }>;
-      }>(rpcUrl, 'getTokenLargestAccounts', [mintAddress], collector);
-      top10Time = largest.fetchedAtIso;
-      top10Slot = largest.slot ?? rpcSlot;
-      top10CallId = largest.callId;
-      const accounts = largest.result?.value || [];
-      if (accounts.length > 0 && supplyUiVal && supplyUiVal > 0) {
-        const topSum = accounts.slice(0, 10).reduce((acc, row) => acc + (row.uiAmount || 0), 0);
-        top10SharePct = Math.min(100, (topSum / supplyUiVal) * 100);
-        top10Raw = `${topSum.toFixed(2)} / ${supplyUiVal.toFixed(2)}`;
-      } else {
-        top10Error = 'Solana RPC returned empty largest accounts list or zero supply.';
+    if (!rpcSupplyRawAtomic || !/^\d+$/.test(rpcSupplyRawAtomic) || BigInt(rpcSupplyRawAtomic) <= 0n) {
+      top10Error = 'Solana RPC mint supply unavailable or zero; refused Top-10 holder concentration.';
+    } else {
+      try {
+        const largest = await solanaRpcCall<{
+          context: { slot: number };
+          value?: Array<{ amount?: string; uiAmount?: number | null }>;
+        }>(rpcUrl, 'getTokenLargestAccounts', [mintAddress], collector);
+        top10Time = largest.fetchedAtIso;
+        top10Slot = largest.slot ?? rpcSlot;
+        top10CallId = largest.callId;
+        const accounts = largest.result?.value || [];
+        const top10Slice = accounts.slice(0, 10);
+        if (top10Slice.length === 0) {
+          top10Error = 'Solana RPC returned empty largest accounts list.';
+        } else if (top10Slice.some((row) => !row.amount || !/^\d+$/.test(row.amount))) {
+          top10Error = 'Solana RPC largest accounts included missing atomic balance; refused partial sum.';
+        } else {
+          const totalSupplyAtomic = BigInt(rpcSupplyRawAtomic);
+          const topSumAtomic = top10Slice.reduce((acc, row) => acc + BigInt(row.amount!), 0n);
+          if (topSumAtomic > totalSupplyAtomic) {
+            top10Error = `Inconsistent Top-10 atomic sum (${topSumAtomic.toString()}) exceeds RPC mint supply (${totalSupplyAtomic.toString()}) — refused instead of clamped.`;
+          } else {
+            const basisPoints = Number((topSumAtomic * 10_000n) / totalSupplyAtomic);
+            top10SharePct = basisPoints / 100;
+            top10Raw = `${topSumAtomic.toString()} / ${totalSupplyAtomic.toString()} (atomic)`;
+          }
+        }
+      } catch (err) {
+        top10Error = err instanceof Error ? err.message : 'Solana RPC getTokenLargestAccounts unavailable';
       }
-    } catch (err) {
-      top10Error = err instanceof Error ? err.message : 'Solana RPC getTokenLargestAccounts unavailable';
     }
   } else {
     top10Error =
       'Indexed holder distribution requires a custom Solana RPC endpoint in Transport & MCP; omitted rather than estimated.';
   }
 
-  // Whole-observation selection (never mix value from fallback A with endpoint/jsonPath from primary B!)
+  // Whole-observation selection: Live MCP Bridge takes priority when configured & verified;
+  // when MCP bridge fails, report accurately WHICH REST source supplied price (or that neither did).
   const gtPriceVal = parseFinite(attrs.price_usd);
   const cgSimplePriceVal = parseFinite(simpleEntry?.usd);
-  const useCgSimpleForPrice = gtPriceVal === null && cgSimplePriceVal !== null;
-  const priceObs: FieldObservation<number> = useCgSimpleForPrice
-    ? {
-        value: cgSimplePriceVal,
-        rawValue: simpleEntry?.usd ?? null,
-        sourceTransport: 'COINGECKO_API_V3',
-        endpoint: simpleUrl,
-        jsonPath: `['${mintAddress}'].usd`,
-        fetchedAtIso: cgSimpleTime,
-        requestSummary: redactRequestSummary(`GET ${simpleUrl}`),
-        mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd" })`,
-        sourceToolCallId: cgSimpleCallId,
-      }
-    : {
-        value: gtPriceVal,
-        rawValue: attrs.price_usd ?? null,
-        sourceTransport: transport,
-        endpoint: tokenUrl,
-        jsonPath: 'data.attributes.price_usd',
-        fetchedAtIso: gtTime,
-        requestSummary: sanitizedTokenReq,
-        mcpEquivalentSnippet: mcpTokenSnippet,
-        sourceToolCallId: gtCallId,
-      };
+  const mcpFailedPrefix = mcpPriceRes ? `MCP failed (${mcpPriceRes.error}) → ` : '';
+  const priceObs: FieldObservation<number> =
+    mcpPriceRes && mcpPriceRes.ok && mcpPriceRes.priceUsd !== undefined
+      ? {
+          value: mcpPriceRes.priceUsd,
+          rawValue: mcpPriceRes.rawPrice ?? mcpPriceRes.priceUsd,
+          sourceTransport: 'COINGECKO_MCP_STREAMABLE',
+          endpoint: mcpPriceRes.endpoint,
+          jsonPath: mcpPriceRes.jsonPath || `result['${mintAddress}'].usd`,
+          fetchedAtIso: mcpPriceRes.fetchedAtIso,
+          requestSummary: `MCP tools/call execute [session=${mcpPriceRes.sessionId?.slice(0, 10)}...]`,
+          mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd" })`,
+          sourceToolCallId: mcpPriceRes.callId,
+          mcpExecutionNote: `Executed live Streamable HTTP MCP (session ${mcpPriceRes.sessionId})`,
+        }
+      : gtPriceVal !== null
+        ? {
+            value: gtPriceVal,
+            rawValue: attrs.price_usd ?? null,
+            sourceTransport: transport,
+            endpoint: tokenUrl,
+            jsonPath: 'data.attributes.price_usd',
+            fetchedAtIso: gtTime,
+            requestSummary: sanitizedTokenReq,
+            mcpEquivalentSnippet: mcpTokenSnippet,
+            sourceToolCallId: gtCallId,
+            mcpExecutionNote: mcpPriceRes
+              ? `${mcpFailedPrefix}${transport} REST supplied price`
+              : 'REST mode · MCP not run in CORS browser',
+          }
+        : cgSimplePriceVal !== null
+          ? {
+              value: cgSimplePriceVal,
+              rawValue: simpleEntry?.usd ?? null,
+              sourceTransport: 'COINGECKO_API_V3',
+              endpoint: simpleUrl,
+              jsonPath: `['${mintAddress}'].usd`,
+              fetchedAtIso: cgSimpleTime,
+              requestSummary: redactRequestSummary(`GET ${simpleUrl}`),
+              mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd" })`,
+              sourceToolCallId: cgSimpleCallId,
+              mcpExecutionNote: mcpPriceRes
+                ? `${mcpFailedPrefix}COINGECKO_API_V3 REST supplied price`
+                : 'REST mode · MCP not run in CORS browser',
+            }
+          : {
+              value: null,
+              rawValue: null,
+              sourceTransport: transport,
+              endpoint: tokenUrl,
+              jsonPath: 'data.attributes.price_usd',
+              fetchedAtIso: gtTime,
+              requestSummary: sanitizedTokenReq,
+              mcpEquivalentSnippet: mcpTokenSnippet,
+              sourceToolCallId: gtCallId,
+              errorNote: mcpPriceRes
+                ? `${mcpFailedPrefix}neither GeckoTerminal nor CoinGecko v3 returned a price`
+                : 'Neither GeckoTerminal nor CoinGecko v3 returned a price',
+              mcpExecutionNote: mcpPriceRes
+                ? `${mcpFailedPrefix}no REST price returned`
+                : 'REST mode · MCP not run in CORS browser',
+            };
 
   const gtMcapVal = parseFinite(attrs.market_cap_usd);
   const cgSimpleMcapVal = parseFinite(simpleEntry?.usd_market_cap);
@@ -889,6 +1088,7 @@ export async function fetchLiveTokenSnapshot(
         requestSummary: redactRequestSummary(`GET ${simpleUrl}`),
         mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd", include_market_cap: true })`,
         sourceToolCallId: cgSimpleCallId,
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       }
     : {
         value: gtMcapVal,
@@ -900,6 +1100,7 @@ export async function fetchLiveTokenSnapshot(
         requestSummary: sanitizedTokenReq,
         mcpEquivalentSnippet: mcpTokenSnippet,
         sourceToolCallId: gtCallId,
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       };
 
   const gtVolVal = parseFinite(attrs.volume_usd?.h24);
@@ -917,6 +1118,7 @@ export async function fetchLiveTokenSnapshot(
         mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd", include_24hr_vol: true })`,
         sourceToolCallId: cgSimpleCallId,
         scopeNote: 'GLOBAL_AGGREGATE',
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       }
     : {
         value: gtVolVal,
@@ -929,6 +1131,7 @@ export async function fetchLiveTokenSnapshot(
         mcpEquivalentSnippet: mcpTokenSnippet,
         sourceToolCallId: gtCallId,
         scopeNote: 'SOLANA_DEX',
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       };
 
   const cgSimpleChangeVal = parseFinite(simpleEntry?.usd_24h_change);
@@ -944,6 +1147,7 @@ export async function fetchLiveTokenSnapshot(
         requestSummary: redactRequestSummary(`GET ${simpleUrl}`),
         mcpEquivalentSnippet: `await client.simple.tokenPrice.getID("solana", { contract_addresses: "${mintAddress}", vs_currencies: "usd", include_24hr_change: true })`,
         sourceToolCallId: cgSimpleCallId,
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       }
     : {
         value: primaryPoolChange24h,
@@ -958,7 +1162,65 @@ export async function fetchLiveTokenSnapshot(
         mcpEquivalentSnippet: mcpTokenSnippet,
         sourceToolCallId: gtCallId,
         errorNote: primaryPoolChange24h === null ? cgSimpleError : undefined,
+        mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
       };
+
+  // Decoupled supply & decimals whole-observation selection (independent of authorityFieldsPresent!)
+  const gtDecimalsVal = attrs.decimals ?? null;
+  const decimalsObs: FieldObservation<number> =
+    rpcDecimalsVal !== null
+      ? {
+          value: rpcDecimalsVal,
+          rawValue: rpcDecimalsVal,
+          sourceTransport: 'SOLANA_MAINNET_RPC',
+          endpoint: rpcUrl,
+          jsonPath: 'result.value.data.parsed.info.decimals',
+          fetchedAtIso: rpcTime,
+          solanaSlot: rpcSlot,
+          requestSummary: `POST ${rpcUrl} method=getAccountInfo`,
+          mcpEquivalentSnippet: '// Verified directly via Solana RPC getAccountInfo (jsonParsed)',
+          sourceToolCallId: rpcCallId,
+          scopeNote: 'SOLANA_ONCHAIN',
+        }
+      : {
+          value: gtDecimalsVal,
+          rawValue: gtDecimalsVal,
+          sourceTransport: transport,
+          endpoint: tokenUrl,
+          jsonPath: 'data.attributes.decimals',
+          fetchedAtIso: gtTime,
+          requestSummary: sanitizedTokenReq,
+          mcpEquivalentSnippet: mcpTokenSnippet,
+          sourceToolCallId: gtCallId,
+        };
+
+  const gtSupplyVal = parseFinite(attrs.normalized_total_supply);
+  const supplyObs: FieldObservation<number> =
+    rpcSupplyUiVal !== null && rpcSupplyRawAtomic !== null
+      ? {
+          value: rpcSupplyUiVal,
+          rawValue: `${rpcSupplyRawAtomic} (decimals=${rpcDecimalsVal})`,
+          sourceTransport: 'SOLANA_MAINNET_RPC',
+          endpoint: rpcUrl,
+          jsonPath: 'result.value.data.parsed.info.supply',
+          fetchedAtIso: rpcTime,
+          solanaSlot: rpcSlot,
+          requestSummary: `POST ${rpcUrl} method=getAccountInfo`,
+          mcpEquivalentSnippet: '// Verified directly via Solana RPC getAccountInfo (jsonParsed)',
+          sourceToolCallId: rpcCallId,
+          scopeNote: 'SOLANA_ONCHAIN',
+        }
+      : {
+          value: gtSupplyVal,
+          rawValue: attrs.normalized_total_supply ?? attrs.total_supply ?? null,
+          sourceTransport: transport,
+          endpoint: tokenUrl,
+          jsonPath: 'data.attributes.normalized_total_supply',
+          fetchedAtIso: gtTime,
+          requestSummary: sanitizedTokenReq,
+          mcpEquivalentSnippet: mcpTokenSnippet,
+          sourceToolCallId: gtCallId,
+        };
 
   const fdvVal = parseFinite(attrs.fdv_usd);
   const reserveVal = parseFinite(attrs.total_reserve_in_usd);
@@ -969,19 +1231,7 @@ export async function fetchLiveTokenSnapshot(
     name: decodeHtmlEntities(attrs.name || attrs.symbol || mintAddress),
     coingeckoCoinId: attrs.coingecko_coin_id ?? null,
     imageUrl: attrs.image_url ?? null,
-    decimals: {
-      value: decimalsVal,
-      rawValue: decimalsVal,
-      sourceTransport: rpcError ? transport : 'SOLANA_MAINNET_RPC',
-      endpoint: rpcError ? tokenUrl : rpcUrl,
-      jsonPath: rpcError ? 'data.attributes.decimals' : 'result.value.data.parsed.info.decimals',
-      fetchedAtIso: rpcError ? gtTime : rpcTime,
-      solanaSlot: rpcSlot,
-      requestSummary: rpcError ? sanitizedTokenReq : `POST ${rpcUrl} method=getAccountInfo`,
-      mcpEquivalentSnippet: mcpTokenSnippet,
-      sourceToolCallId: rpcError ? gtCallId : rpcCallId,
-      scopeNote: 'SOLANA_ONCHAIN',
-    },
+    decimals: decimalsObs,
     priceUsd: priceObs,
     change24hPct: changeObs,
     marketCapUsd: marketCapObs,
@@ -995,6 +1245,7 @@ export async function fetchLiveTokenSnapshot(
       requestSummary: sanitizedTokenReq,
       mcpEquivalentSnippet: mcpTokenSnippet,
       sourceToolCallId: gtCallId,
+      mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
     },
     reserveUsd: {
       value: reserveVal,
@@ -1007,23 +1258,10 @@ export async function fetchLiveTokenSnapshot(
       mcpEquivalentSnippet: mcpTokenSnippet,
       sourceToolCallId: gtCallId,
       scopeNote: 'SOLANA_DEX',
+      mcpExecutionNote: 'REST mode · MCP not run in CORS browser',
     },
     volume24hUsd: volumeObs,
-    totalSupplyUi: {
-      value: supplyUiVal,
-      rawValue: supplyUiVal,
-      sourceTransport: rpcError ? transport : 'SOLANA_MAINNET_RPC',
-      endpoint: rpcError ? tokenUrl : rpcUrl,
-      jsonPath: rpcError
-        ? 'data.attributes.normalized_total_supply'
-        : 'result.value.data.parsed.info.supply',
-      fetchedAtIso: rpcError ? gtTime : rpcTime,
-      solanaSlot: rpcSlot,
-      requestSummary: rpcError ? sanitizedTokenReq : `POST ${rpcUrl} method=getAccountInfo`,
-      mcpEquivalentSnippet: mcpTokenSnippet,
-      sourceToolCallId: rpcError ? gtCallId : rpcCallId,
-      scopeNote: 'SOLANA_ONCHAIN',
-    },
+    totalSupplyUi: supplyObs,
     mintAuthority: {
       value: mintAuthVal,
       rawValue: mintAuthVal,
@@ -1035,7 +1273,7 @@ export async function fetchLiveTokenSnapshot(
       requestSummary: `POST ${rpcUrl} method=getAccountInfo params=["${mintAddress}"]`,
       mcpEquivalentSnippet: `// Verified directly via Solana RPC getAccountInfo (jsonParsed)`,
       sourceToolCallId: rpcCallId,
-      errorNote: rpcError,
+      errorNote: rpcAuthError,
       scopeNote: 'SOLANA_ONCHAIN',
     },
     freezeAuthority: {
@@ -1049,7 +1287,7 @@ export async function fetchLiveTokenSnapshot(
       requestSummary: `POST ${rpcUrl} method=getAccountInfo params=["${mintAddress}"]`,
       mcpEquivalentSnippet: `// Verified directly via Solana RPC getAccountInfo (jsonParsed)`,
       sourceToolCallId: rpcCallId,
-      errorNote: rpcError,
+      errorNote: rpcAuthError,
       scopeNote: 'SOLANA_ONCHAIN',
     },
     authorityFieldsPresent,
@@ -1058,7 +1296,7 @@ export async function fetchLiveTokenSnapshot(
       rawValue: top10Raw,
       sourceTransport: 'SOLANA_MAINNET_RPC',
       endpoint: rpcUrl,
-      jsonPath: 'result.value[0..9].uiAmount / supply',
+      jsonPath: 'result.value[0..9].amount / parsed.info.supply (atomic)',
       fetchedAtIso: top10Time,
       solanaSlot: top10Slot,
       requestSummary: `POST ${rpcUrl} method=getTokenLargestAccounts params=["${mintAddress}"]`,
@@ -1127,7 +1365,6 @@ export async function fetchSolanaWalletHolding(
     }
   }
 
-  // Derive exact uiAmount from summed BigInt raw amount whenever decimals are present
   if (totalRaw > 0n && decimals >= 0) {
     totalUi = Number(totalRaw) / Math.pow(10, decimals);
   }

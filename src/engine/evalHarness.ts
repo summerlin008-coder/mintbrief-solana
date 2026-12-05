@@ -70,7 +70,7 @@ function obs<T extends string | number | boolean | null>(
   value: T | null,
   endpoint: string,
   jsonPath: string,
-  sourceTransport: FieldObservation<T>['sourceTransport'] = 'DETERMINISTIC_FIXTURE',
+  pinnedOriginNote?: string,
   solanaSlot?: number,
   errorNote?: string,
   scopeNote?: FieldObservation<T>['scopeNote']
@@ -78,13 +78,14 @@ function obs<T extends string | number | boolean | null>(
   return {
     value,
     rawValue: value,
-    sourceTransport,
+    sourceTransport: 'DETERMINISTIC_FIXTURE',
     endpoint,
     jsonPath,
     fetchedAtIso: EVAL_TIME,
     solanaSlot,
-    requestSummary: `GET ${endpoint}`,
+    requestSummary: `[EVAL FIXTURE] ${endpoint}`,
     mcpEquivalentSnippet: `await client.onchain.networks.tokens.getAddress({ network: "solana", address: "..." })`,
+    pinnedOriginNote,
     errorNote,
     scopeNote,
   };
@@ -110,28 +111,29 @@ function makeSnapshot(overrides: {
 }): NormalizedTokenSnapshot {
   const tokenEndpoint = `https://api.geckoterminal.com/api/v2/networks/solana/tokens/${overrides.mint}?include=top_pools`;
   const rpcEndpoint = 'https://solana-rpc.publicnode.com';
+  const rpcPinned = 'Pinned from Solana Mainnet RPC (getAccountInfo offline fixture)';
   return {
     mintAddress: overrides.mint,
     symbol: overrides.symbol,
     name: overrides.name,
     coingeckoCoinId: overrides.cgId ?? null,
     imageUrl: null,
-    decimals: obs(6, rpcEndpoint, 'result.value.data.parsed.info.decimals', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
-    priceUsd: obs(overrides.price ?? null, tokenEndpoint, 'data.attributes.price_usd'),
-    change24hPct: obs(overrides.change24h ?? null, tokenEndpoint, 'included[0].attributes.price_change_percentage.h24'),
-    marketCapUsd: obs(overrides.mcap ?? null, tokenEndpoint, 'data.attributes.market_cap_usd'),
-    fdvUsd: obs(overrides.fdv ?? null, tokenEndpoint, 'data.attributes.fdv_usd'),
-    reserveUsd: obs(overrides.reserve ?? null, tokenEndpoint, 'data.attributes.total_reserve_in_usd', 'DETERMINISTIC_FIXTURE', undefined, undefined, 'SOLANA_DEX'),
-    volume24hUsd: obs(overrides.vol24h ?? null, tokenEndpoint, 'data.attributes.volume_usd.h24', 'DETERMINISTIC_FIXTURE', undefined, undefined, 'SOLANA_DEX'),
-    totalSupplyUi: obs(overrides.supply ?? null, rpcEndpoint, 'result.value.uiAmount', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
-    mintAuthority: obs(overrides.mintAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.mintAuthority', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
-    freezeAuthority: obs(overrides.freezeAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.freezeAuthority', 'SOLANA_MAINNET_RPC', 477787960, undefined, 'SOLANA_ONCHAIN'),
+    decimals: obs(6, rpcEndpoint, 'result.value.data.parsed.info.decimals', rpcPinned, 477787960, undefined, 'SOLANA_ONCHAIN'),
+    priceUsd: obs(overrides.price ?? null, tokenEndpoint, 'data.attributes.price_usd', 'Pinned from GeckoTerminal Onchain v2'),
+    change24hPct: obs(overrides.change24h ?? null, tokenEndpoint, 'included[0].attributes.price_change_percentage.h24', 'Pinned from GeckoTerminal Onchain v2'),
+    marketCapUsd: obs(overrides.mcap ?? null, tokenEndpoint, 'data.attributes.market_cap_usd', 'Pinned from GeckoTerminal Onchain v2'),
+    fdvUsd: obs(overrides.fdv ?? null, tokenEndpoint, 'data.attributes.fdv_usd', 'Pinned from GeckoTerminal Onchain v2'),
+    reserveUsd: obs(overrides.reserve ?? null, tokenEndpoint, 'data.attributes.total_reserve_in_usd', 'Pinned from GeckoTerminal Onchain v2', undefined, undefined, 'SOLANA_DEX'),
+    volume24hUsd: obs(overrides.vol24h ?? null, tokenEndpoint, 'data.attributes.volume_usd.h24', 'Pinned from GeckoTerminal Onchain v2', undefined, undefined, 'SOLANA_DEX'),
+    totalSupplyUi: obs(overrides.supply ?? null, rpcEndpoint, 'result.value.uiAmount', rpcPinned, 477787960, undefined, 'SOLANA_ONCHAIN'),
+    mintAuthority: obs(overrides.mintAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.mintAuthority', rpcPinned, 477787960, undefined, 'SOLANA_ONCHAIN'),
+    freezeAuthority: obs(overrides.freezeAuth ?? null, rpcEndpoint, 'result.value.data.parsed.info.freezeAuthority', rpcPinned, 477787960, undefined, 'SOLANA_ONCHAIN'),
     authorityFieldsPresent: overrides.authorityFieldsPresent ?? true,
     top10ConcentrationPct: obs(
       overrides.top10 ?? null,
       rpcEndpoint,
       'result.value[0..9].uiAmount',
-      'SOLANA_MAINNET_RPC',
+      'Pinned from Solana Mainnet RPC (getTokenLargestAccounts offline fixture)',
       477787960,
       overrides.top10Error,
       'SOLANA_ONCHAIN'
@@ -187,8 +189,11 @@ function makeCandidate(
     matchReason: `Matched ticker ${symbol}`,
     matchType,
     rawPoolIndex,
+    searchTransport: 'DETERMINISTIC_FIXTURE',
+    searchCallId: `eval-fixture-search-${symbol.toLowerCase()}`,
     searchEndpoint,
     searchFetchedAtIso: EVAL_TIME,
+    pinnedOriginNote: 'Pinned from GeckoTerminal search/pools (offline eval fixture)',
   };
 }
 
