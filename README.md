@@ -1,6 +1,6 @@
 # MintBrief — Zero-Hallucination Solana Research Agent
 
-> **Data by CoinGecko API** ([coingecko.com/en/api](https://www.coingecko.com/en/api)) · On-chain DEX liquidity data via [GeckoTerminal](https://www.geckoterminal.com) · Built for Superteam Earn Long Tail Hackathon (Track 2: AI Agents) · Live Demo: [summerlin008-coder.github.io/mintbrief-solana](https://summerlin008-coder.github.io/mintbrief-solana/)
+> **Data by CoinGecko API** ([coingecko.com/en/api](https://www.coingecko.com/en/api)) · On-chain DEX liquidity data via [GeckoTerminal](https://www.geckoterminal.com) · Built for Superteam Earn Long Tail Hackathon (Track 2: AI Agents) · Live Demo: [summerlin008-coder.github.io/mintbrief-solana](https://summerlin008-coder.github.io/mintbrief-solana/) · Demo Video: [youtu.be/seEUCxoqB8Q](https://youtu.be/seEUCxoqB8Q)
 
 MintBrief is a deterministic, citation-bound Solana token research workbench designed to eliminate the three failure modes of generic crypto AI agents: guessing the wrong token mint on ticker collisions, emitting ungrounded numeric claims, and fabricating missing long-tail metrics.
 
